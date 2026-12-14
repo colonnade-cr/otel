@@ -1,0 +1,23 @@
+name: querious-otel
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  OpenTelemetry OTLP (Protobuf & JSON) streaming ingestion into SQL tables (otel_logs, otel_metrics, otel_traces)
+  and OTLP/Prometheus metrics export for Querious.
+
+crystal: '>= 1.22.0'
+license: MIT
+
+dependencies:
+  querious-engine:
+    github: querious-cr/engine
+    branch: main
+  querious-proto:
+    github: querious-cr/proto
+    branch: main
+  querious-metrics:
+    github: querious-cr/metrics
+    branch: main

@@ -1,0 +1,7 @@
+require "querious-engine"
+require "querious-proto"
+require "querious-metrics"
+require "./querious/otel/otlp_proto"
+require "./querious/otel/tables"
+require "./querious/otel/receiver"
+require "./querious/otel/exporter"
