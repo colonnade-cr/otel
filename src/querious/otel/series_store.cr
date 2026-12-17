@@ -1,4 +1,5 @@
 require "json"
+require "set"
 require "querious-engine"
 require "querious-metrics"
 require "./otlp_proto"
@@ -6,6 +7,8 @@ require "./otlp_proto"
 module Querious
   module Otel
     # Canonical metadata entry for an active metric time series.
+    # Pre-parses and caches its Prometheus-compatible label map once on creation
+    # to eliminate repeated `JSON.parse` overhead across queries and metadata APIs.
     struct SeriesEntry
       getter series_id : UInt64
       getter tenant_id : String
@@ -19,6 +22,8 @@ module Querious
       getter first_seen_ns : Int64
       getter last_seen_ns : Int64
 
+      @cached_labels : Hash(String, String)
+
       def initialize(
         @series_id : UInt64,
         @tenant_id : String,
@@ -31,21 +36,43 @@ module Querious
         @resource_attributes_json : String,
         @first_seen_ns : Int64,
         @last_seen_ns : Int64,
+        parsed_labels : Hash(String, String)? = nil,
       )
+        @cached_labels = parsed_labels || SeriesEntry.parse_labels(
+          @metric_name,
+          @service_name,
+          @resource_attributes_json,
+          @attributes_json,
+        )
       end
 
-      # Returns merged Prometheus-compatible label map (`__name__`, `service_name`,
-      # resource attributes, and datapoint attributes).
+      # Returns a safe copy of the merged Prometheus-compatible label map
+      # (`__name__`, `service_name`, resource attributes, and datapoint attributes).
       def labels : Hash(String, String)
+        @cached_labels.dup
+      end
+
+      # Returns the cached pre-parsed label map directly for read-only callers
+      # (zero `JSON.parse`, zero hash allocation). Do not mutate the returned hash.
+      def cached_labels : Hash(String, String)
+        @cached_labels
+      end
+
+      def self.parse_labels(
+        metric_name : String,
+        service_name : String,
+        resource_attributes_json : String,
+        attributes_json : String,
+      ) : Hash(String, String)
         result = {} of String => String
-        result["__name__"] = @metric_name
-        result["service_name"] = @service_name unless @service_name.empty?
-        merge_json_labels(@resource_attributes_json, result)
-        merge_json_labels(@attributes_json, result)
+        result["__name__"] = metric_name
+        result["service_name"] = service_name unless service_name.empty?
+        merge_json_labels(resource_attributes_json, result)
+        merge_json_labels(attributes_json, result)
         result
       end
 
-      private def merge_json_labels(raw : String, target : Hash(String, String)) : Nil
+      private def self.merge_json_labels(raw : String, target : Hash(String, String)) : Nil
         return if raw.empty? || raw == "{}"
         if h = JSON.parse(raw).as_h?
           h.each { |k, v| target[k] = OtlpProto.any_to_string(v) }
@@ -54,14 +81,77 @@ module Querious
       end
     end
 
-    # Cardinality-bounded, tenant-scoped, SQL-queryable `TableProvider` tracking
-    # active OTel metric series keyed by `series_id` (`tenant_id + resource_id +
+    # Cardinality-bounded, TTL-evictable, tenant-scoped, SQL-queryable `TableProvider`
+    # tracking active OTel metric series keyed by `series_id` (`tenant_id + resource_id +
     # metric_name + sorted datapoint attributes`).
     #
-    # Prevents multi-pod series collisions and supports Prometheus metadata
-    # endpoints (`/api/v1/labels`, `/api/v1/label/:name/values`, `/api/v1/series`).
+    # Maintains per-tenant pre-parsed label caches and inverted `{key, value} => Set(UInt64)`
+    # postings so `label_names`, `label_values`, `series`, and PromQL `series_id -> labels`
+    # lookups execute without per-row `JSON.parse`. Supports `tenant_id` / `metric_name`
+    # filter pushdown in `#scan` and `evict_stale(cutoff_ns)` TTL cleanup.
     class SeriesStore
       include TableProvider
+
+      private class TenantBucket
+        getter entries = {} of UInt64 => SeriesEntry
+        getter inverted = {} of {String, String} => Set(UInt64)
+        getter label_values = {} of String => Hash(String, Int64)
+        getter tuple_counts = {} of {String, String, String} => Int64
+
+        def insert(entry : SeriesEntry) : Nil
+          sid = entry.series_id
+          @entries[sid] = entry
+          entry.cached_labels.each do |k, v|
+            postings = @inverted[{k, v}] ||= Set(UInt64).new
+            postings.add(sid)
+
+            val_counts = @label_values[k] ||= {} of String => Int64
+            val_counts[v] = (val_counts[v]? || 0_i64) + 1_i64
+          end
+          tkey = {entry.metric_name, entry.service_name, entry.attributes_json}
+          @tuple_counts[tkey] = (@tuple_counts[tkey]? || 0_i64) + 1_i64
+        end
+
+        def remove(sid : UInt64) : SeriesEntry?
+          entry = @entries.delete(sid)
+          return nil unless entry
+
+          entry.cached_labels.each do |k, v|
+            if postings = @inverted[{k, v}]?
+              postings.delete(sid)
+              @inverted.delete({k, v}) if postings.empty?
+            end
+            if val_counts = @label_values[k]?
+              if cnt = val_counts[v]?
+                if cnt <= 1_i64
+                  val_counts.delete(v)
+                  @label_values.delete(k) if val_counts.empty?
+                else
+                  val_counts[v] = cnt - 1_i64
+                end
+              end
+            end
+          end
+
+          tkey = {entry.metric_name, entry.service_name, entry.attributes_json}
+          if tcnt = @tuple_counts[tkey]?
+            if tcnt <= 1_i64
+              @tuple_counts.delete(tkey)
+            else
+              @tuple_counts[tkey] = tcnt - 1_i64
+            end
+          end
+          entry
+        end
+
+        def empty? : Bool
+          @entries.empty?
+        end
+
+        def size : Int32
+          @entries.size
+        end
+      end
 
       SCHEMA = Columnar::Schema.new([
         Columnar::Field.new("series_id", Columnar::DataType.int64, nullable: false),
@@ -81,7 +171,8 @@ module Querious
       getter quota_enforcer : Security::QuotaEnforcer?
 
       @mutex = Mutex.new
-      @tenants = {} of String => Hash(UInt64, SeriesEntry)
+      @tenants = {} of String => TenantBucket
+      @by_id = {} of UInt64 => SeriesEntry
 
       def initialize(
         @max_series_per_tenant : Int64 = 100_000_i64,
@@ -113,9 +204,9 @@ module Querious
         end
 
         @mutex.synchronize do
-          bucket = @tenants[tid] ||= {} of UInt64 => SeriesEntry
-          if existing = bucket[sid]?
-            bucket[sid] = SeriesEntry.new(
+          bucket = @tenants[tid] ||= TenantBucket.new
+          if existing = bucket.entries[sid]?
+            updated = SeriesEntry.new(
               series_id: sid,
               tenant_id: tid,
               resource_id: existing.resource_id,
@@ -127,7 +218,10 @@ module Querious
               resource_attributes_json: existing.resource_attributes_json,
               first_seen_ns: Math.min(existing.first_seen_ns, point.time_unix_nano),
               last_seen_ns: Math.max(existing.last_seen_ns, point.time_unix_nano),
+              parsed_labels: existing.cached_labels,
             )
+            bucket.entries[sid] = updated
+            @by_id[sid] = updated
             return true
           end
 
@@ -145,7 +239,7 @@ module Querious
             return false
           end
 
-          bucket[sid] = SeriesEntry.new(
+          entry = SeriesEntry.new(
             series_id: sid,
             tenant_id: tid,
             resource_id: point.resource_id,
@@ -158,7 +252,108 @@ module Querious
             first_seen_ns: point.time_unix_nano,
             last_seen_ns: point.time_unix_nano,
           )
+          bucket.insert(entry)
+          @by_id[sid] = entry
           true
+        end
+      end
+
+      # Evicts all series whose `last_seen_ns < cutoff_ns` (optionally scoped to a
+      # single `tenant_id`), reclaiming RAM, inverted postings, and label dictionaries.
+      # Returns the number of evicted series.
+      def evict_stale(cutoff_ns : Int64, tenant_id : String? = nil) : Int64
+        evicted = 0_i64
+        @mutex.synchronize do
+          if tid = tenant_id
+            if bucket = @tenants[tid]?
+              evicted += evict_bucket_unlocked(bucket, cutoff_ns)
+              @tenants.delete(tid) if bucket.empty?
+            end
+          else
+            empty_tenants = [] of String
+            @tenants.each do |t, bucket|
+              evicted += evict_bucket_unlocked(bucket, cutoff_ns)
+              empty_tenants << t if bucket.empty?
+            end
+            empty_tenants.each { |t| @tenants.delete(t) }
+          end
+        end
+        evicted
+      end
+
+      # O(1) lookup of a `SeriesEntry` by `series_id` (optionally scoped to `tenant_id`).
+      def entry_for(series_id : UInt64, tenant_id : String? = nil) : SeriesEntry?
+        @mutex.synchronize do
+          if tid = tenant_id
+            @tenants[tid]?.try(&.entries[series_id]?)
+          else
+            @by_id[series_id]?
+          end
+        end
+      end
+
+      # O(1) lookup of pre-parsed labels for `series_id` with zero `JSON.parse`.
+      def labels_for(series_id : UInt64, tenant_id : String? = nil) : Hash(String, String)?
+        @mutex.synchronize do
+          entry = tenant_id ? @tenants[tenant_id]?.try(&.entries[series_id]?) : @by_id[series_id]?
+          entry.try(&.cached_labels)
+        end
+      end
+
+      # Returns series IDs matching `{key, value}` from the inverted postings index.
+      def postings(key : String, value : String, tenant_id : String? = nil) : Set(UInt64)
+        @mutex.synchronize do
+          if tid = tenant_id
+            if set = @tenants[tid]?.try(&.inverted[{key, value}]?)
+              set.dup
+            else
+              Set(UInt64).new
+            end
+          else
+            out = Set(UInt64).new
+            @tenants.each_value do |bucket|
+              if set = bucket.inverted[{key, value}]?
+                set.each { |sid| out.add(sid) }
+              end
+            end
+            out
+          end
+        end
+      end
+
+      # Intersects inverted `{key, value}` postings for exact equality matchers
+      # and returns matching `SeriesEntry` records without any `JSON.parse`.
+      def match_entries(
+        eq_matchers : Array({String, String}),
+        tenant_id : String? = nil,
+      ) : Array(SeriesEntry)
+        @mutex.synchronize do
+          if tid = tenant_id
+            bucket = @tenants[tid]?
+            return [] of SeriesEntry unless bucket
+            match_bucket_unlocked(bucket, eq_matchers)
+          else
+            out = [] of SeriesEntry
+            @tenants.each_value do |bucket|
+              out.concat(match_bucket_unlocked(bucket, eq_matchers))
+            end
+            out
+          end
+        end
+      end
+
+      # O(1) check whether a flat `(metric_name, service_name, attributes_json)` tuple
+      # belongs to `tenant_id` in this `SeriesStore`.
+      def has_series_tuple?(
+        tenant_id : String,
+        metric_name : String,
+        service_name : String,
+        attributes_json : String,
+      ) : Bool
+        @mutex.synchronize do
+          bucket = @tenants[tenant_id]?
+          return false unless bucket
+          (bucket.tuple_counts[{metric_name, service_name, attributes_json}]? || 0_i64) > 0_i64
         end
       end
 
@@ -174,36 +369,66 @@ module Querious
 
       def series_for_tenant(tenant_id : String) : Array(SeriesEntry)
         @mutex.synchronize do
-          @tenants[tenant_id]?.try(&.values) || [] of SeriesEntry
+          @tenants[tenant_id]?.try(&.entries.values) || [] of SeriesEntry
         end
       end
 
       def all_series : Array(SeriesEntry)
         @mutex.synchronize do
           out = [] of SeriesEntry
-          @tenants.each_value { |h| out.concat(h.values) }
+          @tenants.each_value { |b| out.concat(b.entries.values) }
           out
         end
       end
 
+      # Returns sorted distinct label names directly from the pre-parsed label index
+      # (zero `JSON.parse`).
       def label_names(tenant_id : String? = nil) : Array(String)
-        entries = tenant_id ? series_for_tenant(tenant_id) : all_series
-        names = Set(String).new
-        entries.each do |e|
-          e.labels.each_key { |k| names.add(k) }
-        end
-        names.to_a.sort!
-      end
-
-      def label_values(label_name : String, tenant_id : String? = nil) : Array(String)
-        entries = tenant_id ? series_for_tenant(tenant_id) : all_series
-        vals = Set(String).new
-        entries.each do |e|
-          if v = e.labels[label_name]?
-            vals.add(v)
+        @mutex.synchronize do
+          if tid = tenant_id
+            bucket = @tenants[tid]?
+            return [] of String unless bucket
+            bucket.label_values.keys.sort!
+          else
+            names = Set(String).new
+            @tenants.each_value do |bucket|
+              bucket.label_values.each_key { |k| names.add(k) }
+            end
+            names.to_a.sort!
           end
         end
-        vals.to_a.sort!
+      end
+
+      # Returns sorted distinct values for `label_name` directly from the pre-parsed
+      # label index (zero `JSON.parse`).
+      def label_values(label_name : String, tenant_id : String? = nil) : Array(String)
+        @mutex.synchronize do
+          if tid = tenant_id
+            bucket = @tenants[tid]?
+            return [] of String unless bucket
+            bucket.label_values[label_name]?.try(&.keys.sort!) || [] of String
+          else
+            vals = Set(String).new
+            @tenants.each_value do |bucket|
+              if vc = bucket.label_values[label_name]?
+                vc.each_key { |v| vals.add(v) }
+              end
+            end
+            vals.to_a.sort!
+          end
+        end
+      end
+
+      # Advertises exact filter pushdown for `tenant_id` and `metric_name` equality /
+      # `IN (...)` predicates so SQL queries never scan other tenants' series.
+      def supports_filter_pushdown(filters : Array(LogicalExpr)) : Array(FilterPushdown)
+        filters.map do |expr|
+          if extract_string_filter(expr, "tenant_id") || extract_string_filter(expr, "metric_name")
+            FilterPushdown::Exact
+          else
+            FilterPushdown::Unsupported
+          end
+        end
       end
 
       def scan(
@@ -211,9 +436,11 @@ module Querious
         filters : Array(LogicalExpr),
         fetch : Int64?,
       ) : ExecutionPlan
+        allowed_tenants = intersect_string_filters(filters, "tenant_id")
+        allowed_metrics = intersect_string_filters(filters, "metric_name")
         store = self
         Metrics::VirtualTableExec.new("otel_series", SCHEMA, projection, fetch) do |pool|
-          entries = store.all_series
+          entries = store.snapshot_filtered(allowed_tenants, allowed_metrics)
           next nil if entries.empty?
           entries.sort_by! { |e| {e.tenant_id, e.metric_name, e.series_id} }
 
@@ -236,6 +463,144 @@ module Querious
             raise ex
           end
         end
+      end
+
+      protected def snapshot_filtered(
+        allowed_tenants : Set(String)?,
+        allowed_metrics : Set(String)?,
+      ) : Array(SeriesEntry)
+        @mutex.synchronize do
+          if allowed_tenants && allowed_tenants.empty?
+            return [] of SeriesEntry
+          end
+          if allowed_metrics && allowed_metrics.empty?
+            return [] of SeriesEntry
+          end
+
+          buckets = [] of TenantBucket
+          if tids = allowed_tenants
+            tids.each do |tid|
+              if b = @tenants[tid]?
+                buckets << b
+              end
+            end
+          else
+            @tenants.each_value { |b| buckets << b }
+          end
+
+          out = [] of SeriesEntry
+          if metrics = allowed_metrics
+            buckets.each do |bucket|
+              metrics.each do |mname|
+                if sids = bucket.inverted[{"__name__", mname}]?
+                  sids.each do |sid|
+                    if e = bucket.entries[sid]?
+                      out << e
+                    end
+                  end
+                end
+              end
+            end
+          else
+            buckets.each { |bucket| out.concat(bucket.entries.values) }
+          end
+          out
+        end
+      end
+
+      private def evict_bucket_unlocked(bucket : TenantBucket, cutoff_ns : Int64) : Int64
+        stale_ids = [] of UInt64
+        bucket.entries.each do |sid, entry|
+          stale_ids << sid if entry.last_seen_ns < cutoff_ns
+        end
+        stale_ids.each do |sid|
+          bucket.remove(sid)
+          @by_id.delete(sid)
+        end
+        stale_ids.size.to_i64
+      end
+
+      private def match_bucket_unlocked(
+        bucket : TenantBucket,
+        eq_matchers : Array({String, String}),
+      ) : Array(SeriesEntry)
+        return bucket.entries.values if eq_matchers.empty?
+
+        # Pick posting sets for every equality matcher and intersect starting from smallest
+        sets = Array(Set(UInt64)).new(eq_matchers.size)
+        eq_matchers.each do |(k, v)|
+          s = bucket.inverted[{k, v}]?
+          return [] of SeriesEntry unless s
+          sets << s
+        end
+        sets.sort_by!(&.size)
+
+        smallest = sets[0]
+        out = [] of SeriesEntry
+        smallest.each do |sid|
+          matched = true
+          i = 1
+          while i < sets.size
+            unless sets[i].includes?(sid)
+              matched = false
+              break
+            end
+            i += 1
+          end
+          if matched
+            if e = bucket.entries[sid]?
+              out << e
+            end
+          end
+        end
+        out
+      end
+
+      private def intersect_string_filters(filters : Array(LogicalExpr), col_name : String) : Set(String)?
+        allowed : Set(String)? = nil
+        filters.each do |expr|
+          expr.split_conjuncts.each do |conj|
+            if vals = extract_string_filter(conj, col_name)
+              if cur = allowed
+                allowed = cur & vals
+              else
+                allowed = vals
+              end
+            end
+          end
+        end
+        allowed
+      end
+
+      private def extract_string_filter(expr : LogicalExpr, col_name : String) : Set(String)?
+        case expr
+        when BinaryExpr
+          return nil unless expr.op.eq?
+          if expr.left.is_a?(ColumnExpr) && expr.left.as(ColumnExpr).name == col_name && expr.right.is_a?(LiteralExpr)
+            if s = expr.right.as(LiteralExpr).value.value.as?(String)
+              return Set{s}
+            end
+          elsif expr.right.is_a?(ColumnExpr) && expr.right.as(ColumnExpr).name == col_name && expr.left.is_a?(LiteralExpr)
+            if s = expr.left.as(LiteralExpr).value.value.as?(String)
+              return Set{s}
+            end
+          end
+        when InListExpr
+          return nil if expr.negated?
+          if expr.expr.is_a?(ColumnExpr) && expr.expr.as(ColumnExpr).name == col_name
+            vals = Set(String).new
+            expr.list.each do |item|
+              return nil unless item.is_a?(LiteralExpr)
+              if s = item.value.value.as?(String)
+                vals.add(s)
+              else
+                return nil
+              end
+            end
+            return vals
+          end
+        end
+        nil
       end
     end
   end

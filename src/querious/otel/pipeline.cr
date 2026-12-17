@@ -192,6 +192,32 @@ module Querious
         )
       end
 
+      # In-place redaction operating directly on parsed `OtelSpan` structs without
+      # allocating a second array or re-encoding protobuf payloads.
+      def redact_spans(spans : Array(OtelSpan)) : Array(OtelSpan)
+        spans.map! { |sp| redact_span(sp) }
+        spans
+      end
+
+      # In-place redaction operating directly on parsed `OtelLogRecord` structs
+      # without allocating a second array or re-encoding protobuf payloads.
+      def redact_logs(records : Array(OtelLogRecord)) : Array(OtelLogRecord)
+        records.map! { |rec| redact_log(rec) }
+        records
+      end
+
+      # In-place redaction operating directly on parsed `OtelMetricPoint` structs.
+      def redact_metrics(points : Array(OtelMetricPoint)) : Array(OtelMetricPoint)
+        points.map! { |pt| redact_metric(pt) }
+        points
+      end
+
+      # In-place redaction operating directly on parsed `OtelProfileSample` structs.
+      def redact_profiles(samples : Array(OtelProfileSample)) : Array(OtelProfileSample)
+        samples.map! { |s| redact_profile(s) }
+        samples
+      end
+
       private def key_sensitive?(key : String) : Bool
         low = key.downcase
         return true if @config.redacted_keys.includes?(low)
@@ -231,6 +257,7 @@ module Querious
       getter sample_rate : Float64
       getter decision_wait : Time::Span
       getter max_traces : Int32
+      getter max_traces_per_tenant : Int32
 
       def initialize(
         @keep_errors : Bool = true,
@@ -238,19 +265,29 @@ module Querious
         @sample_rate : Float64 = 1.0,
         @decision_wait : Time::Span = 5.seconds,
         @max_traces : Int32 = 10_000,
+        max_traces_per_tenant : Int32? = nil,
       )
         raise ArgumentError.new("sample_rate must be in 0.0..1.0") if @sample_rate < 0.0 || @sample_rate > 1.0
         raise ArgumentError.new("max_traces must be >= 1") if @max_traces < 1
+        per_tenant = max_traces_per_tenant || @max_traces
+        raise ArgumentError.new("max_traces_per_tenant must be >= 1") if per_tenant < 1
+        @max_traces_per_tenant = per_tenant
       end
     end
 
-    # Stateful tail-based trace sampler assembling spans by `trace_id` with:
+    # Stateful, per-tenant isolated tail-based trace sampler assembling spans by
+    # `{tenant_id, trace_id}` with:
     # - 100% retention of traces containing any error span (`status_code == 2`)
     # - 100% retention of traces exceeding `latency_threshold_ns`
     # - Deterministic probabilistic sampling (`sample_rate`) for healthy traces
-    # - Bounded memory (`max_traces`) with oldest-trace eviction and TTL (`decision_wait`)
+    # - Per-tenant `max_traces_per_tenant` isolation caps (a bursty tenant can never
+    #   evict another tenant's buffered traces)
+    # - O(1) FIFO `Deque` expiry queue ordered by insertion/expiry timestamp
     class TailSampler
+      alias TraceKey = {String, String}
+
       private class TraceBuffer
+        getter tenant_id : String
         getter trace_id : String
         getter first_seen : Time
         getter spans : Array(OtelSpan)
@@ -259,7 +296,7 @@ module Querious
         property max_end_ns : Int64 = 0_i64
         property max_span_duration_ns : Int64 = 0_i64
 
-        def initialize(@trace_id : String, @first_seen : Time)
+        def initialize(@tenant_id : String, @trace_id : String, @first_seen : Time)
           @spans = [] of OtelSpan
         end
 
@@ -280,7 +317,10 @@ module Querious
       getter config : TailSamplerConfig
 
       @mutex = Mutex.new
-      @buffers = {} of String => TraceBuffer
+      @buffers = {} of TraceKey => TraceBuffer
+      @tenant_queues = {} of String => Deque(TraceKey)
+      @tenant_counts = {} of String => Int32
+      @expiry_queue = Deque({Time, TraceKey}).new
       @kept_traces = Atomic(Int64).new(0_i64)
       @dropped_traces = Atomic(Int64).new(0_i64)
 
@@ -295,28 +335,46 @@ module Querious
         @dropped_traces.get
       end
 
-      def buffered_trace_count : Int32
-        @mutex.synchronize { @buffers.size }
+      def buffered_trace_count(tenant_id : String? = nil) : Int32
+        @mutex.synchronize do
+          if tid = tenant_id
+            @tenant_counts[tid]? || 0
+          else
+            @buffers.size
+          end
+        end
       end
 
-      # Adds spans to trace assembly buffers. Returns any spans immediately
-      # decided due to `max_traces` capacity eviction or expired `decision_wait`.
+      # Adds spans to tenant-isolated trace assembly buffers. Returns any spans
+      # immediately decided due to per-tenant/global capacity eviction or expired
+      # `decision_wait` (O(1) amortized via FIFO `Deque`).
       def add_spans(spans : Array(OtelSpan), now : Time = Time.utc) : Array(OtelSpan)
         emitted = [] of OtelSpan
         @mutex.synchronize do
           spans.each do |sp|
+            tenant = sp.tenant_id.empty? ? "default" : sp.tenant_id
             tid = sp.trace_id.empty? ? "anon:#{sp.span_id}" : sp.trace_id
-            buf = @buffers[tid]?
+            key = {tenant, tid}
+            buf = @buffers[key]?
             unless buf
-              # Evict oldest trace if buffer is full
-              while @buffers.size >= @config.max_traces
-                oldest_key = @buffers.first_key?
-                break unless oldest_key
-                evicted = @buffers.delete(oldest_key).not_nil!
-                decide_and_collect(evicted, emitted)
+              # Enforce per-tenant cap first so one bursty tenant never evicts another tenant
+              while (@tenant_counts[tenant]? || 0) >= @config.max_traces_per_tenant
+                break unless evict_oldest_for_tenant_unlocked(tenant, emitted)
               end
-              buf = TraceBuffer.new(tid, now)
-              @buffers[tid] = buf
+
+              # Enforce global cap fairly by evicting from the tenant with the largest footprint
+              while @buffers.size >= @config.max_traces
+                victim_tenant = largest_tenant_unlocked(tenant)
+                break unless victim_tenant
+                break unless evict_oldest_for_tenant_unlocked(victim_tenant, emitted)
+              end
+
+              buf = TraceBuffer.new(tenant, tid, now)
+              @buffers[key] = buf
+              tq = @tenant_queues[tenant] ||= Deque(TraceKey).new
+              tq.push(key)
+              @tenant_counts[tenant] = (@tenant_counts[tenant]? || 0) + 1
+              enqueue_expiry_unlocked(now, key)
             end
             buf.add(sp)
           end
@@ -341,21 +399,85 @@ module Querious
         @mutex.synchronize do
           @buffers.each_value { |buf| decide_and_collect(buf, emitted) }
           @buffers.clear
+          @tenant_queues.clear
+          @tenant_counts.clear
+          @expiry_queue.clear
         end
         emitted
       end
 
+      # Inserts `{first_seen, key}` into the FIFO expiry `Deque` in O(1) for the
+      # normal monotonic timestamp case (preserving ordering even if out-of-order
+      # timestamps are supplied in tests).
+      private def enqueue_expiry_unlocked(first_seen : Time, key : TraceKey) : Nil
+        if @expiry_queue.empty? || @expiry_queue.last[0] <= first_seen
+          @expiry_queue.push({first_seen, key})
+          return
+        end
+        # Rare out-of-order timestamp: insert in sorted position from the tail
+        tmp = [] of {Time, TraceKey}
+        while !@expiry_queue.empty? && @expiry_queue.last[0] > first_seen
+          tmp << @expiry_queue.pop
+        end
+        @expiry_queue.push({first_seen, key})
+        tmp.reverse_each { |item| @expiry_queue.push(item) }
+      end
+
+      # O(1) amortized FIFO expiry check — stops at the first non-expired trace.
       private def flush_expired_unlocked(now : Time, emitted : Array(OtelSpan)) : Nil
-        expired_keys = [] of String
-        @buffers.each do |tid, buf|
-          if (now - buf.first_seen) >= @config.decision_wait
-            expired_keys << tid
+        wait = @config.decision_wait
+        while !@expiry_queue.empty?
+          first_seen, key = @expiry_queue.first
+          buf = @buffers[key]?
+          if buf.nil? || buf.first_seen != first_seen
+            # Entry was already evicted; discard stale queue node in O(1)
+            @expiry_queue.shift
+            next
+          end
+          break if (now - first_seen) < wait
+          @expiry_queue.shift
+          remove_buffer_unlocked(key, emitted)
+        end
+      end
+
+      private def evict_oldest_for_tenant_unlocked(tenant : String, emitted : Array(OtelSpan)) : Bool
+        tq = @tenant_queues[tenant]?
+        return false unless tq
+        while !tq.empty?
+          oldest_key = tq.shift
+          if @buffers.has_key?(oldest_key)
+            remove_buffer_unlocked(oldest_key, emitted)
+            return true
           end
         end
-        expired_keys.each do |tid|
-          if buf = @buffers.delete(tid)
-            decide_and_collect(buf, emitted)
+        @tenant_queues.delete(tenant) if tq.empty?
+        false
+      end
+
+      private def largest_tenant_unlocked(fallback : String) : String?
+        best_tenant : String? = nil
+        best_count = 0
+        @tenant_counts.each do |t, cnt|
+          if cnt > best_count
+            best_count = cnt
+            best_tenant = t
           end
+        end
+        best_tenant || (@tenant_counts.has_key?(fallback) ? fallback : nil)
+      end
+
+      private def remove_buffer_unlocked(key : TraceKey, emitted : Array(OtelSpan)) : Nil
+        if buf = @buffers.delete(key)
+          tenant = key[0]
+          if cnt = @tenant_counts[tenant]?
+            if cnt <= 1
+              @tenant_counts.delete(tenant)
+              @tenant_queues.delete(tenant)
+            else
+              @tenant_counts[tenant] = cnt - 1
+            end
+          end
+          decide_and_collect(buf, emitted)
         end
       end
 
@@ -488,6 +610,57 @@ module Querious
                     end
         pushed = @hub.push_profiles(processed)
         PipelineResult.new(accepted: pushed, rejected: processed.size.to_i64 - pushed)
+      end
+
+      # Zero-re-encode helper: redacts `OtelSpan` structs in-place without
+      # protobuf re-encoding or intermediate array copies.
+      def redact_spans(spans : Array(OtelSpan)) : Array(OtelSpan)
+        return spans if spans.empty?
+        if r = @redactor
+          r.redact_spans(spans)
+        end
+        spans
+      end
+
+      # Zero-re-encode helper: redacts `OtelLogRecord` structs in-place without
+      # protobuf re-encoding or intermediate array copies.
+      def redact_logs(records : Array(OtelLogRecord)) : Array(OtelLogRecord)
+        return records if records.empty?
+        if r = @redactor
+          r.redact_logs(records)
+        end
+        records
+      end
+
+      # Zero-re-encode helper: redacts `OtelMetricPoint` structs in-place.
+      def redact_metrics(points : Array(OtelMetricPoint)) : Array(OtelMetricPoint)
+        return points if points.empty?
+        if r = @redactor
+          r.redact_metrics(points)
+        end
+        points
+      end
+
+      # Zero-re-encode helper: redacts `OtelProfileSample` structs in-place.
+      def redact_profiles(samples : Array(OtelProfileSample)) : Array(OtelProfileSample)
+        return samples if samples.empty?
+        if r = @redactor
+          r.redact_profiles(samples)
+        end
+        samples
+      end
+
+      # Zero-re-encode trace pipeline helper: redacts `spans` in-place and passes
+      # them through `tail_sampler` (when configured), returning decided spans directly
+      # as parsed `OtelSpan` structs for immediate storage ingestion.
+      def filter_spans(spans : Array(OtelSpan), now : Time = Time.utc) : Array(OtelSpan)
+        return spans if spans.empty?
+        redact_spans(spans)
+        if sampler = @tail_sampler
+          sampler.add_spans(spans, now)
+        else
+          spans
+        end
       end
     end
   end

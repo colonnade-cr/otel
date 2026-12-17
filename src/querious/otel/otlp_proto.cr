@@ -677,6 +677,35 @@ module Querious
       AGGREGATION_TEMPORALITY_DELTA       = 1
       AGGREGATION_TEMPORALITY_CUMULATIVE  = 2
 
+      FNV1A_64_OFFSET_BASIS = 0xcbf29ce484222325_u64
+      FNV1A_64_PRIME        = 0x00000100000001b3_u64
+
+      # Computes a deterministic 64-bit FNV-1a hash for collision-free resource,
+      # scope, and partition IDs (eliminating 32-bit FNV-1a's ~77k birthday cliff).
+      def fnv1a_64(bytes : Bytes) : UInt64
+        hash = FNV1A_64_OFFSET_BASIS
+        bytes.each do |b|
+          hash ^= b.to_u64
+          hash &*= FNV1A_64_PRIME
+        end
+        hash
+      end
+
+      # Overload accepting a `String` without intermediate allocation.
+      def fnv1a_64(str : String) : UInt64
+        fnv1a_64(str.to_slice)
+      end
+
+      # Alias for `fnv1a_64` computing a 64-bit collision-resistant hash.
+      def hash64(bytes : Bytes) : UInt64
+        fnv1a_64(bytes)
+      end
+
+      # Alias for `fnv1a_64` accepting a `String`.
+      def hash64(str : String) : UInt64
+        fnv1a_64(str.to_slice)
+      end
+
       # Encodes an OTLP `Export*ServiceResponse` protobuf message with optional `partial_success`.
       def encode_export_response(partial_success : ExportPartialSuccess? = nil) : Bytes
         w = WireWriter.new
