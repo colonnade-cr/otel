@@ -291,7 +291,7 @@ module Querious
 
     # PromQL Parser, AST, SQL-backed Translator/Evaluator, and Prometheus/Grafana
     # HTTP API (`/api/v1/query`, `/api/v1/query_range`, `/api/v1/labels`,
-    # `/api/v1/label/:name/values`, `/api/v1/series`).
+    # `/api/v1/label/:name/values`, `/api/v1/series`, `/api/v1/metadata`).
     module PromQL
       class ParseError < Querious::Error
       end
@@ -328,6 +328,57 @@ module Querious
         end
       end
 
+      enum AtModifierKind : UInt8
+        None
+        Timestamp
+        Start
+        End
+      end
+
+      struct AtModifier
+        getter kind : AtModifierKind
+        getter timestamp_ns : Int64
+
+        def initialize(@kind : AtModifierKind = AtModifierKind::None, @timestamp_ns : Int64 = 0_i64)
+        end
+
+        def none? : Bool
+          @kind.none?
+        end
+
+        def resolve(eval_ns : Int64, query_start_ns : Int64, query_end_ns : Int64) : Int64
+          case @kind
+          when AtModifierKind::Timestamp then @timestamp_ns
+          when AtModifierKind::Start     then query_start_ns
+          when AtModifierKind::End       then query_end_ns
+          else                                eval_ns
+          end
+        end
+      end
+
+      enum VectorMatchCardinality : UInt8
+        OneToOne
+        ManyToOne # group_left
+        OneToMany # group_right
+      end
+
+      struct VectorMatching
+        getter? on : Bool
+        getter matching_labels : Array(String)
+        getter cardinality : VectorMatchCardinality
+        getter include_labels : Array(String)
+        getter? return_bool : Bool
+
+        def initialize(
+          @on : Bool = false,
+          @matching_labels : Array(String) = [] of String,
+          @cardinality : VectorMatchCardinality = VectorMatchCardinality::OneToOne,
+          @include_labels : Array(String) = [] of String,
+          @return_bool : Bool = false,
+        )
+        end
+      end
+
       abstract class Expr
       end
 
@@ -341,16 +392,47 @@ module Querious
       class VectorSelector < Expr
         getter metric_name : String
         getter matchers : Array(Matcher)
+        getter offset_ns : Int64
+        getter at_modifier : AtModifier
 
-        def initialize(@metric_name : String, @matchers : Array(Matcher) = [] of Matcher)
+        def initialize(
+          @metric_name : String,
+          @matchers : Array(Matcher) = [] of Matcher,
+          @offset_ns : Int64 = 0_i64,
+          @at_modifier : AtModifier = AtModifier.new,
+        )
         end
       end
 
       class MatrixSelector < Expr
         getter selector : VectorSelector
         getter range_ns : Int64
+        getter offset_ns : Int64
+        getter at_modifier : AtModifier
 
-        def initialize(@selector : VectorSelector, @range_ns : Int64)
+        def initialize(
+          @selector : VectorSelector,
+          @range_ns : Int64,
+          @offset_ns : Int64 = 0_i64,
+          @at_modifier : AtModifier = AtModifier.new,
+        )
+        end
+      end
+
+      class SubqueryExpr < Expr
+        getter expr : Expr
+        getter range_ns : Int64
+        getter step_ns : Int64
+        getter offset_ns : Int64
+        getter at_modifier : AtModifier
+
+        def initialize(
+          @expr : Expr,
+          @range_ns : Int64,
+          @step_ns : Int64,
+          @offset_ns : Int64 = 0_i64,
+          @at_modifier : AtModifier = AtModifier.new,
+        )
         end
       end
 
@@ -367,8 +449,15 @@ module Querious
         getter expr : Expr
         getter grouping : Array(String)
         getter? without : Bool
+        getter param : Expr?
 
-        def initialize(@op : String, @expr : Expr, @grouping : Array(String) = [] of String, @without : Bool = false)
+        def initialize(
+          @op : String,
+          @expr : Expr,
+          @grouping : Array(String) = [] of String,
+          @without : Bool = false,
+          @param : Expr? = nil,
+        )
         end
       end
 
@@ -376,8 +465,14 @@ module Querious
         getter op : String
         getter lhs : Expr
         getter rhs : Expr
+        getter matching : VectorMatching
 
-        def initialize(@op : String, @lhs : Expr, @rhs : Expr)
+        def initialize(
+          @op : String,
+          @lhs : Expr,
+          @rhs : Expr,
+          @matching : VectorMatching = VectorMatching.new,
+        )
         end
       end
 
@@ -399,7 +494,8 @@ module Querious
       end
 
       # Parses PromQL duration literals such as `5m`, `30s`, `1h30m`, `500ms`.
-      def self.parse_duration_ns(raw : String) : Int64
+      def self.parse_duration_ns(raw : String, allow_zero : Bool = false) : Int64
+        raise ParseError.new("Empty PromQL duration") if raw.empty?
         total = 0_i64
         pos = 0
         while pos < raw.size
@@ -419,15 +515,34 @@ module Querious
           total += num * unit_ns
           pos = m.end(0)
         end
-        raise ParseError.new("Empty PromQL duration") if total <= 0_i64
+        raise ParseError.new("Empty PromQL duration") if !allow_zero && total <= 0_i64
         total
       end
 
+      # Parses a signed PromQL duration literal (e.g., `5m`, `-1m`, `+30s`, `0s`).
+      def self.parse_signed_duration_ns(raw : String) : Int64
+        trimmed = raw.strip
+        raise ParseError.new("Empty PromQL duration") if trimmed.empty?
+        sign = 1_i64
+        body = trimmed
+        if body.starts_with?('-')
+          sign = -1_i64
+          body = body[1..]
+        elsif body.starts_with?('+')
+          body = body[1..]
+        end
+        sign * parse_duration_ns(body, allow_zero: true)
+      end
+
       # Recursive-descent PromQL parser supporting selectors, regex matchers,
-      # range vectors, range functions, aggregations (`by`/`without`),
-      # `histogram_quantile`, and binary operators with standard precedence.
+      # range vectors, subqueries, `offset`/`@` modifiers, range & instant functions,
+      # aggregations (`by`/`without`, `topk`/`bottomk`/`quantile`),
+      # `histogram_quantile`, binary operators with `bool`/`on`/`ignoring`/`group_left`/`group_right`,
+      # and set operators (`and`/`or`/`unless`) with standard PromQL precedence.
       class Parser
-        AGG_OPS = {"sum", "avg", "min", "max", "count"}
+        AGG_OPS                  = {"sum", "avg", "min", "max", "count", "stddev", "stdvar", "group", "topk", "bottomk", "quantile"}
+        PARAM_AGG_OPS            = {"topk", "bottomk", "quantile"}
+        DEFAULT_SUBQUERY_STEP_NS = 60_i64 * 1_000_000_000_i64
 
         @src : String
         @pos = 0
@@ -458,7 +573,41 @@ module Querious
         end
 
         def parse_expr : Expr
-          parse_comparison
+          parse_or
+        end
+
+        private def parse_or : Expr
+          lhs = parse_and_unless
+          loop do
+            skip_ws
+            if try_match_keyword("or")
+              matching = parse_vector_matching(allow_bool: false)
+              rhs = parse_and_unless
+              lhs = BinaryExpr.new("or", lhs, rhs, matching)
+            else
+              break
+            end
+          end
+          lhs
+        end
+
+        private def parse_and_unless : Expr
+          lhs = parse_comparison
+          loop do
+            skip_ws
+            op = if try_match_keyword("and")
+                   "and"
+                 elsif try_match_keyword("unless")
+                   "unless"
+                 else
+                   nil
+                 end
+            break unless op
+            matching = parse_vector_matching(allow_bool: false)
+            rhs = parse_comparison
+            lhs = BinaryExpr.new(op, lhs, rhs, matching)
+          end
+          lhs
         end
 
         private def parse_comparison : Expr
@@ -467,8 +616,9 @@ module Querious
             skip_ws
             op = match_any_op(["==", "!=", "<=", ">=", "<", ">"])
             break unless op
+            matching = parse_vector_matching(allow_bool: true)
             rhs = parse_additive
-            lhs = BinaryExpr.new(op, lhs, rhs)
+            lhs = BinaryExpr.new(op, lhs, rhs, matching)
           end
           lhs
         end
@@ -479,8 +629,9 @@ module Querious
             skip_ws
             op = match_any_op(["+", "-"])
             break unless op
+            matching = parse_vector_matching(allow_bool: false)
             rhs = parse_multiplicative
-            lhs = BinaryExpr.new(op, lhs, rhs)
+            lhs = BinaryExpr.new(op, lhs, rhs, matching)
           end
           lhs
         end
@@ -491,8 +642,9 @@ module Querious
             skip_ws
             op = match_any_op(["*", "/", "%"])
             break unless op
+            matching = parse_vector_matching(allow_bool: false)
             rhs = parse_unary
-            lhs = BinaryExpr.new(op, lhs, rhs)
+            lhs = BinaryExpr.new(op, lhs, rhs, matching)
           end
           lhs
         end
@@ -506,7 +658,19 @@ module Querious
             @pos += 1
             return parse_unary
           end
-          parse_primary
+          parse_power
+        end
+
+        private def parse_power : Expr
+          lhs = parse_postfix(parse_primary)
+          skip_ws
+          if peek == '^'
+            @pos += 1
+            matching = parse_vector_matching(allow_bool: false)
+            rhs = parse_unary
+            return BinaryExpr.new("^", lhs, rhs, matching)
+          end
+          lhs
         end
 
         private def parse_primary : Expr
@@ -528,7 +692,7 @@ module Querious
 
           if ch == '{'
             matchers = parse_matchers
-            return maybe_matrix(VectorSelector.new("", matchers))
+            return VectorSelector.new("", matchers)
           end
 
           ident = read_ident
@@ -537,26 +701,33 @@ module Querious
           low = ident.downcase
           skip_ws
 
-          # Aggregation operator: `sum by (a, b) (expr)` or `sum(expr) by (a, b)`
+          # Aggregation operator: `sum by (a, b) (expr)`, `sum(expr) by (a, b)`,
+          # `topk(2, expr)`, `topk by (s) (2, expr)`, `topk(2, expr) by (s)`
           if AGG_OPS.includes?(low)
             saved = @pos
             grouping, without, has_prefix_clause = try_parse_grouping_clause
             skip_ws
             if peek == '('
               @pos += 1
+              param : Expr? = nil
+              if PARAM_AGG_OPS.includes?(low)
+                param = parse_expr
+                skip_ws
+                expect_char(',')
+              end
               arg = parse_expr
               skip_ws
               expect_char(')')
               unless has_prefix_clause
                 grouping, without, _ = try_parse_grouping_clause
               end
-              return AggregateExpr.new(low, arg, grouping, without)
+              return AggregateExpr.new(low, arg, grouping, without, param)
             else
               @pos = saved
             end
           end
 
-          # Function call: `rate(m[5m])`, `histogram_quantile(0.95, ...)`
+          # Function call: `rate(m[5m])`, `histogram_quantile(0.95, ...)`, `absent(m)`
           if peek == '('
             @pos += 1
             args = [] of Expr
@@ -573,24 +744,197 @@ module Querious
             return CallExpr.new(low, args)
           end
 
-          # Vector / Matrix selector
+          # Special floating-point literals `Inf` and `NaN`
+          if (low == "inf" || low == "nan") && peek != '{' && peek != '['
+            return NumberLit.new(low == "inf" ? Float64::INFINITY : Float64::NAN)
+          end
+
+          # Vector selector (matrix/subquery/offset/@ handled by `parse_postfix`)
           matchers = peek == '{' ? parse_matchers : [] of Matcher
-          maybe_matrix(VectorSelector.new(ident, matchers))
+          VectorSelector.new(ident, matchers)
         end
 
-        private def maybe_matrix(sel : VectorSelector) : Expr
-          skip_ws
-          if peek == '['
-            @pos += 1
-            start = @pos
-            while @pos < @src.size && @src[@pos] != ']'
+        private def parse_postfix(expr : Expr) : Expr
+          loop do
+            skip_ws
+            if peek == '['
               @pos += 1
+              start = @pos
+              while @pos < @src.size && @src[@pos] != ']'
+                @pos += 1
+              end
+              expect_char(']')
+              inside = @src[start...(@pos - 1)].strip
+              if colon_idx = inside.index(':')
+                range_str = inside[0...colon_idx].strip
+                step_str = inside[(colon_idx + 1)..].strip
+                range_ns = PromQL.parse_duration_ns(range_str)
+                step_ns = step_str.empty? ? DEFAULT_SUBQUERY_STEP_NS : PromQL.parse_duration_ns(step_str)
+                offset_ns, at_mod = parse_optional_time_modifiers
+                expr = SubqueryExpr.new(expr, range_ns, step_ns, offset_ns, at_mod)
+              else
+                unless expr.is_a?(VectorSelector)
+                  raise ParseError.new("Range selector [#{inside}] requires a vector selector (use [range:step] for subqueries)")
+                end
+                unless expr.offset_ns == 0_i64 && expr.at_modifier.none?
+                  raise ParseError.new("Cannot apply range selector after offset/@ modifier")
+                end
+                range_ns = PromQL.parse_duration_ns(inside)
+                offset_ns, at_mod = parse_optional_time_modifiers
+                expr = MatrixSelector.new(expr, range_ns, offset_ns, at_mod)
+              end
+            elsif expr.is_a?(VectorSelector) && expr.offset_ns == 0_i64 && expr.at_modifier.none? && has_time_modifier_ahead?
+              offset_ns, at_mod = parse_optional_time_modifiers
+              expr = VectorSelector.new(expr.metric_name, expr.matchers, offset_ns, at_mod)
+            else
+              break
             end
-            expect_char(']')
-            dur_str = @src[start...(@pos - 1)].strip
-            return MatrixSelector.new(sel, PromQL.parse_duration_ns(dur_str))
           end
-          sel
+          expr
+        end
+
+        private def has_time_modifier_ahead? : Bool
+          skip_ws
+          return true if peek == '@'
+          peek_keyword?("offset")
+        end
+
+        private def parse_optional_time_modifiers : {Int64, AtModifier}
+          offset_ns = 0_i64
+          at_mod = AtModifier.new
+          seen_offset = false
+          seen_at = false
+
+          2.times do
+            skip_ws
+            if !seen_offset && try_match_keyword("offset")
+              skip_ws
+              dur_start = @pos
+              if peek == '-' || peek == '+'
+                @pos += 1
+              end
+              while @pos < @src.size && @src[@pos].ascii_alphanumeric?
+                @pos += 1
+              end
+              dur_raw = @src[dur_start...@pos]
+              offset_ns = PromQL.parse_signed_duration_ns(dur_raw)
+              seen_offset = true
+            elsif !seen_at && peek == '@'
+              @pos += 1
+              skip_ws
+              if try_match_keyword("start")
+                skip_ws
+                expect_char('(')
+                skip_ws
+                expect_char(')')
+                at_mod = AtModifier.new(AtModifierKind::Start)
+              elsif try_match_keyword("end")
+                skip_ws
+                expect_char('(')
+                skip_ws
+                expect_char(')')
+                at_mod = AtModifier.new(AtModifierKind::End)
+              else
+                sign = 1.0
+                if peek == '-'
+                  sign = -1.0
+                  @pos += 1
+                elsif peek == '+'
+                  @pos += 1
+                end
+                skip_ws
+                ts_sec = sign * parse_number.value
+                at_mod = AtModifier.new(AtModifierKind::Timestamp, (ts_sec * 1_000_000_000.0).to_i64)
+              end
+              seen_at = true
+            else
+              break
+            end
+          end
+
+          {offset_ns, at_mod}
+        end
+
+        private def parse_vector_matching(allow_bool : Bool) : VectorMatching
+          return_bool = false
+          if allow_bool
+            skip_ws
+            if try_match_keyword("bool")
+              return_bool = true
+            end
+          end
+
+          is_on = false
+          matching_labels = [] of String
+          skip_ws
+          if try_match_keyword("on")
+            is_on = true
+            matching_labels = parse_label_list
+          elsif try_match_keyword("ignoring")
+            is_on = false
+            matching_labels = parse_label_list
+          end
+
+          cardinality = VectorMatchCardinality::OneToOne
+          include_labels = [] of String
+          skip_ws
+          if try_match_keyword("group_left")
+            cardinality = VectorMatchCardinality::ManyToOne
+            include_labels = try_parse_optional_group_label_list
+          elsif try_match_keyword("group_right")
+            cardinality = VectorMatchCardinality::OneToMany
+            include_labels = try_parse_optional_group_label_list
+          end
+
+          VectorMatching.new(
+            on: is_on,
+            matching_labels: matching_labels,
+            cardinality: cardinality,
+            include_labels: include_labels,
+            return_bool: return_bool,
+          )
+        end
+
+        private def parse_label_list : Array(String)
+          skip_ws
+          expect_char('(')
+          cols = [] of String
+          skip_ws
+          unless peek == ')'
+            loop do
+              skip_ws
+              c = read_ident
+              raise ParseError.new("Expected label name in label list at position #{@pos}") if c.empty?
+              cols << c
+              skip_ws
+              break unless peek == ','
+              @pos += 1
+              skip_ws
+              break if peek == ')'
+            end
+          end
+          expect_char(')')
+          cols
+        end
+
+        private def try_parse_optional_group_label_list : Array(String)
+          skip_ws
+          return [] of String unless peek == '('
+          saved = @pos
+          begin
+            cols = parse_label_list
+            skip_ws
+            # If nothing valid follows for the RHS expression, this `(...)` was
+            # actually the parenthesized RHS expression itself (e.g. `a * on(x) group_left (b)`).
+            if eof? || peek == ')' || peek == ',' || peek == ']'
+              @pos = saved
+              return [] of String
+            end
+            cols
+          rescue ParseError
+            @pos = saved
+            [] of String
+          end
         end
 
         private def try_parse_grouping_clause : {Array(String), Bool, Bool}
@@ -610,6 +954,8 @@ module Querious
                 skip_ws
                 break unless peek == ','
                 @pos += 1
+                skip_ws
+                break if peek == ')'
               end
             end
             expect_char(')')
@@ -667,15 +1013,32 @@ module Querious
           NumberLit.new(val)
         end
 
+        private def ident_char?(c : Char) : Bool
+          c.ascii_alphanumeric? || c == '_' || c == ':' || c == '.'
+        end
+
+        private def peek_keyword?(kw : String) : Bool
+          return false if @pos + kw.size > @src.size
+          slice = @src[@pos, kw.size]
+          return false unless slice.compare(kw, case_insensitive: true) == 0
+          after = @pos + kw.size
+          return true if after >= @src.size
+          !ident_char?(@src[after])
+        end
+
+        private def try_match_keyword(kw : String) : Bool
+          if peek_keyword?(kw)
+            @pos += kw.size
+            true
+          else
+            false
+          end
+        end
+
         private def read_ident : String
           start = @pos
-          while @pos < @src.size
-            c = @src[@pos]
-            if c.ascii_alphanumeric? || c == '_' || c == ':' || c == '.'
-              @pos += 1
-            else
-              break
-            end
+          while @pos < @src.size && ident_char?(@src[@pos])
+            @pos += 1
           end
           @src[start...@pos]
         end
@@ -820,10 +1183,20 @@ module Querious
         private class WindowCursor
           property left : Int32 = 0
           property right : Int32 = 0
+          property last_eval_ns : Int64 = Int64::MIN
           getter deque = Deque(Int32).new
+
+          def reset : Nil
+            @left = 0
+            @right = 0
+            @last_eval_ns = Int64::MIN
+            @deque.clear
+          end
 
           # Advances `[left, right)` to cover `[window_start, eval_ns]` in O(1) amortized.
           def advance(ts : Array(Int64), window_start : Int64, eval_ns : Int64) : Nil
+            reset if eval_ns < @last_eval_ns
+            @last_eval_ns = eval_ns
             n = ts.size
             while @right < n && ts[@right] <= eval_ns
               @right += 1
@@ -842,6 +1215,8 @@ module Querious
             eval_ns : Int64,
             is_min : Bool,
           ) : Nil
+            reset if eval_ns < @last_eval_ns
+            @last_eval_ns = eval_ns
             n = ts.size
             while @right < n && ts[@right] <= eval_ns
               v = vals[@right]
@@ -870,18 +1245,39 @@ module Querious
         # single-scan vectorized `query_range` evaluation.
         private class RangeEvalContext
           getter selector_data : Hash(String, Array(CachedSeries))
-          getter vector_cursors = {} of UInt64 => Array(Int32)
+          getter query_start_ns : Int64
+          getter query_end_ns : Int64
+          getter vector_cursors = {} of UInt64 => {Array(Int32), Int64}
           getter matrix_cursors = {} of UInt64 => Array(WindowCursor)
 
-          def initialize(@selector_data : Hash(String, Array(CachedSeries)))
+          def initialize(
+            @selector_data : Hash(String, Array(CachedSeries)),
+            @query_start_ns : Int64 = 0_i64,
+            @query_end_ns : Int64 = 0_i64,
+          )
+          end
+
+          def fork_cursors : RangeEvalContext
+            RangeEvalContext.new(@selector_data, @query_start_ns, @query_end_ns)
           end
 
           def series_for(sel_key : String) : Array(CachedSeries)
             @selector_data[sel_key]? || [] of CachedSeries
           end
 
-          def vector_cursor_array(node_id : UInt64, count : Int32) : Array(Int32)
-            @vector_cursors[node_id] ||= Array(Int32).new(count, 0)
+          def vector_cursor_array(node_id : UInt64, count : Int32, eval_ns : Int64) : Array(Int32)
+            if entry = @vector_cursors[node_id]?
+              arr, last_ts = entry
+              if eval_ns < last_ts
+                arr.fill(0)
+              end
+              @vector_cursors[node_id] = {arr, eval_ns}
+              arr
+            else
+              arr = Array(Int32).new(count, 0)
+              @vector_cursors[node_id] = {arr, eval_ns}
+              arr
+            end
           end
 
           def matrix_cursor_array(node_id : UInt64, count : Int32) : Array(WindowCursor)
@@ -922,8 +1318,8 @@ module Querious
 
         # Evaluates a PromQL range query over `[start_sec, end_sec]` with `step_sec`.
         # Pre-fetches every unique selector in ONE single SQL/query scan over
-        # `[start_ns - max_range_ns - lookback_ns, end_ns]` and evaluates all
-        # timestamps in memory via O(S + T) sliding-window pointers.
+        # the full required range + lookback + offsets/subqueries and evaluates
+        # all timestamps in memory via O(S + T) sliding-window pointers.
         def query_range(
           promql : String,
           start_sec : Float64,
@@ -999,6 +1395,31 @@ module Querious
           vals.to_a.sort!
         end
 
+        # Returns metric metadata keyed by metric name for `/api/v1/metadata`,
+        # optionally filtered by `metric` and capped by `limit`.
+        def metadata(
+          metric : String? = nil,
+          limit : Int32? = nil,
+          tenant_id : String? = nil,
+          cancellation : CancellationToken = CancellationToken.new,
+        ) : Hash(String, Array(RemoteWriteCodec::MetricMeta))
+          names = label_values("__name__", tenant_id, cancellation)
+          if m = metric
+            unless m.empty?
+              names.select! { |n| n == m }
+            end
+          end
+          if lim = limit
+            raise ArgumentError.new("limit must be >= 0") if lim < 0
+            names = names.first(lim)
+          end
+          result = {} of String => Array(RemoteWriteCodec::MetricMeta)
+          names.each do |name|
+            result[name] = [RemoteWriteCodec::MetricMeta.new("gauge", "", "")]
+          end
+          result
+        end
+
         # Lists matching series label sets for `/api/v1/series?match[]=...`,
         # using `SeriesStore` inverted postings when attached (zero `JSON.parse`).
         def series(
@@ -1042,7 +1463,8 @@ module Querious
         end
 
         # Walks the PromQL AST and pre-fetches every unique `VectorSelector` in
-        # ONE single SQL/query scan over `[start_ns - max_range_ns - lookback_ns, end_ns]`.
+        # ONE single SQL/query scan covering the union of all required ranges,
+        # lookbacks, `offset`/`@` modifiers, and nested subqueries.
         private def prefetch_selectors(
           ast : Expr,
           start_ns : Int64,
@@ -1050,14 +1472,13 @@ module Querious
           cancel : CancellationToken,
           tenant_id : String?,
         ) : RangeEvalContext
-          selectors = {} of String => {VectorSelector, Int64}
-          collect_selectors(ast, selectors)
+          selectors = {} of String => {VectorSelector, Int64, Int64}
+          collect_selectors(ast, start_ns, end_ns, start_ns, end_ns, selectors)
 
           selector_data = {} of String => Array(CachedSeries)
-          selectors.each do |sel_key, (selector, max_range_ns)|
+          selectors.each do |sel_key, (selector, fetch_start, fetch_end)|
             cancel.check!
-            fetch_start = start_ns - max_range_ns - @lookback_ns
-            raw_series = fetch_selector_series(selector, fetch_start, end_ns, cancel, tenant_id)
+            raw_series = fetch_selector_series(selector, fetch_start, fetch_end, cancel, tenant_id)
             cached = Array(CachedSeries).new(raw_series.size)
             raw_series.each do |lbls, pts|
               next if pts.empty?
@@ -1066,33 +1487,92 @@ module Querious
             selector_data[sel_key] = cached
           end
 
-          RangeEvalContext.new(selector_data)
+          RangeEvalContext.new(selector_data, start_ns, end_ns)
         end
 
-        private def collect_selectors(expr : Expr, collected : Hash(String, {VectorSelector, Int64})) : Nil
+        private def resolve_window_bounds(
+          cur_start_ns : Int64,
+          cur_end_ns : Int64,
+          query_start_ns : Int64,
+          query_end_ns : Int64,
+          offset_ns : Int64,
+          at_mod : AtModifier,
+        ) : {Int64, Int64}
+          if at_mod.none?
+            {cur_start_ns - offset_ns, cur_end_ns - offset_ns}
+          else
+            ts = at_mod.resolve(cur_start_ns, query_start_ns, query_end_ns) - offset_ns
+            {ts, ts}
+          end
+        end
+
+        private def record_selector_window(
+          selector : VectorSelector,
+          win_start : Int64,
+          win_end : Int64,
+          collected : Hash(String, {VectorSelector, Int64, Int64}),
+        ) : Nil
+          key = selector_cache_key(selector)
+          if existing = collected[key]?
+            collected[key] = {existing[0], Math.min(existing[1], win_start), Math.max(existing[2], win_end)}
+          else
+            collected[key] = {selector, win_start, win_end}
+          end
+        end
+
+        private def collect_selectors(
+          expr : Expr,
+          cur_start_ns : Int64,
+          cur_end_ns : Int64,
+          query_start_ns : Int64,
+          query_end_ns : Int64,
+          collected : Hash(String, {VectorSelector, Int64, Int64}),
+        ) : Nil
           case expr
           when VectorSelector
-            key = selector_cache_key(expr)
-            if existing = collected[key]?
-              collected[key] = {existing[0], existing[1]}
-            else
-              collected[key] = {expr, 0_i64}
-            end
+            eff_start, eff_end = resolve_window_bounds(
+              cur_start_ns, cur_end_ns, query_start_ns, query_end_ns, expr.offset_ns, expr.at_modifier
+            )
+            record_selector_window(expr, eff_start - @lookback_ns, eff_end, collected)
           when MatrixSelector
-            key = selector_cache_key(expr.selector)
-            if existing = collected[key]?
-              collected[key] = {existing[0], Math.max(existing[1], expr.range_ns)}
-            else
-              collected[key] = {expr.selector, expr.range_ns}
-            end
+            eff_start, eff_end = resolve_window_bounds(
+              cur_start_ns, cur_end_ns, query_start_ns, query_end_ns, expr.offset_ns, expr.at_modifier
+            )
+            record_selector_window(expr.selector, eff_start - expr.range_ns - @lookback_ns, eff_end, collected)
+          when SubqueryExpr
+            eff_start, eff_end = resolve_window_bounds(
+              cur_start_ns, cur_end_ns, query_start_ns, query_end_ns, expr.offset_ns, expr.at_modifier
+            )
+            collect_selectors(
+              expr.expr,
+              eff_start - expr.range_ns - expr.step_ns,
+              eff_end,
+              query_start_ns,
+              query_end_ns,
+              collected,
+            )
           when CallExpr
-            expr.args.each { |a| collect_selectors(a, collected) }
+            expr.args.each do |a|
+              collect_selectors(a, cur_start_ns, cur_end_ns, query_start_ns, query_end_ns, collected)
+            end
           when AggregateExpr
-            collect_selectors(expr.expr, collected)
+            if p = expr.param
+              collect_selectors(p, cur_start_ns, cur_end_ns, query_start_ns, query_end_ns, collected)
+            end
+            collect_selectors(expr.expr, cur_start_ns, cur_end_ns, query_start_ns, query_end_ns, collected)
           when BinaryExpr
-            collect_selectors(expr.lhs, collected)
-            collect_selectors(expr.rhs, collected)
+            collect_selectors(expr.lhs, cur_start_ns, cur_end_ns, query_start_ns, query_end_ns, collected)
+            collect_selectors(expr.rhs, cur_start_ns, cur_end_ns, query_start_ns, query_end_ns, collected)
           end
+        end
+
+        private def apply_time_modifiers(
+          eval_ns : Int64,
+          offset_ns : Int64,
+          at_mod : AtModifier,
+          ctx : RangeEvalContext,
+        ) : Int64
+          at_mod.resolve(eval_ns, ctx.query_start_ns, ctx.query_end_ns) - offset_ns
         end
 
         private def selector_cache_key(selector : VectorSelector) : String
@@ -1116,15 +1596,16 @@ module Querious
           when NumberLit
             [InstantSample.new({} of String => String, eval_sec, expr.value)]
           when VectorSelector
+            eff_eval_ns = apply_time_modifiers(eval_ns, expr.offset_ns, expr.at_modifier, ctx)
             series_list = ctx.series_for(selector_cache_key(expr))
-            cursors = ctx.vector_cursor_array(expr.object_id, series_list.size)
-            lookback_start = eval_ns - @lookback_ns
+            cursors = ctx.vector_cursor_array(expr.object_id, series_list.size, eff_eval_ns)
+            lookback_start = eff_eval_ns - @lookback_ns
             out = [] of InstantSample
             series_list.each_with_index do |series, idx|
               ts = series.timestamps
               n = ts.size
               r = cursors[idx]
-              while r < n && ts[r] <= eval_ns
+              while r < n && ts[r] <= eff_eval_ns
                 r += 1
               end
               cursors[idx] = r
@@ -1144,22 +1625,60 @@ module Querious
           end
         end
 
-        private def eval_call_cached(
+        private def eval_subquery(
+          sub : SubqueryExpr,
+          eval_ns : Int64,
+          cancel : CancellationToken,
+          ctx : RangeEvalContext,
+        ) : {Array(CachedSeries), Int64}
+          eff_eval_ns = apply_time_modifiers(eval_ns, sub.offset_ns, sub.at_modifier, ctx)
+          step_ns = sub.step_ns
+          num_steps = sub.range_ns // step_ns
+          first_ns = eff_eval_ns - num_steps * step_ns
+
+          sub_ctx = ctx.fork_cursors
+          by_key = {} of String => {Hash(String, String), Array({Int64, Float64})}
+
+          t_ns = first_ns
+          while t_ns <= eff_eval_ns
+            cancel.check!
+            t_sec = t_ns.to_f64 / 1_000_000_000.0
+            samples = eval_expr_cached(sub.expr, t_ns, t_sec, cancel, sub_ctx)
+            samples.each do |s|
+              key = label_set_key(s.labels)
+              entry = by_key[key]?
+              unless entry
+                entry = {s.labels, [] of {Int64, Float64}}
+                by_key[key] = entry
+              end
+              entry[1] << {t_ns, s.value}
+            end
+            t_ns += step_ns
+          end
+
+          result = Array(CachedSeries).new(by_key.size)
+          by_key.each_value do |(lbls, pts)|
+            next if pts.empty?
+            result << CachedSeries.new(lbls, pts)
+          end
+          {result, eff_eval_ns}
+        end
+
+        private def eval_range_call(
           expr : CallExpr,
+          range_arg : Expr,
           eval_ns : Int64,
           eval_sec : Float64,
           cancel : CancellationToken,
           ctx : RangeEvalContext,
+          extra_param : Float64 = 0.0,
         ) : Array(InstantSample)
-          case expr.func
-          when "rate", "irate", "increase", "delta", "avg_over_time", "sum_over_time", "min_over_time", "max_over_time", "count_over_time"
-            unless expr.args.size == 1 && expr.args[0].is_a?(MatrixSelector)
-              raise ParseError.new("#{expr.func} requires a single range vector argument")
-            end
-            mat = expr.args[0].as(MatrixSelector)
-            series_list = ctx.series_for(selector_cache_key(mat.selector))
+          case range_arg
+          when MatrixSelector
+            eff_eval_ns = apply_time_modifiers(eval_ns, range_arg.offset_ns, range_arg.at_modifier, ctx)
+            series_list = ctx.series_for(selector_cache_key(range_arg.selector))
             cursors = ctx.matrix_cursor_array(expr.object_id, series_list.size)
-            window_start = eval_ns - mat.range_ns
+            window_start = eff_eval_ns - range_arg.range_ns
             is_min = expr.func == "min_over_time"
             is_max = expr.func == "max_over_time"
 
@@ -1169,74 +1688,19 @@ module Querious
               ts = series.timestamps
               vals = series.values
               if (is_min || is_max) && !series.has_non_finite?
-                cursor.advance_extremum(ts, vals, window_start, eval_ns, is_min)
+                cursor.advance_extremum(ts, vals, window_start, eff_eval_ns, is_min)
               else
-                cursor.advance(ts, window_start, eval_ns)
+                cursor.advance(ts, window_start, eff_eval_ns)
               end
 
               left = cursor.left
               right = cursor.right
-              count = right - left
-              next if count <= 0
+              next if right <= left
 
-              computed : Float64? = case expr.func
-                                    when "rate"
-                                      if count >= 2
-                                        dt_ns = ts[right - 1] - ts[left]
-                                        if dt_ns > 0_i64
-                                          if inc = series.range_increase(left, right)
-                                            inc / (dt_ns.to_f64 / 1_000_000_000.0)
-                                          end
-                                        end
-                                      end
-                                    when "irate"
-                                      if count >= 2
-                                        dt_ns = ts[right - 1] - ts[right - 2]
-                                        if dt_ns > 0_i64
-                                          prev = vals[right - 2]
-                                          curr = vals[right - 1]
-                                          diff = curr < prev ? curr : (curr - prev)
-                                          diff / (dt_ns.to_f64 / 1_000_000_000.0)
-                                        end
-                                      end
-                                    when "increase"
-                                      series.range_increase(left, right)
-                                    when "delta"
-                                      count >= 2 ? (vals[right - 1] - vals[left]) : nil
-                                    when "avg_over_time"
-                                      series.range_sum(left, right) / count.to_f64
-                                    when "sum_over_time"
-                                      series.range_sum(left, right)
-                                    when "min_over_time"
-                                      if !series.has_non_finite? && !cursor.deque.empty?
-                                        vals[cursor.deque.first]
-                                      else
-                                        m = vals[left]
-                                        i = left + 1
-                                        while i < right
-                                          m = vals[i] if vals[i] < m
-                                          i += 1
-                                        end
-                                        m
-                                      end
-                                    when "max_over_time"
-                                      if !series.has_non_finite? && !cursor.deque.empty?
-                                        vals[cursor.deque.first]
-                                      else
-                                        m = vals[left]
-                                        i = left + 1
-                                        while i < right
-                                          m = vals[i] if vals[i] > m
-                                          i += 1
-                                        end
-                                        m
-                                      end
-                                    when "count_over_time"
-                                      count.to_f64
-                                    else
-                                      nil
-                                    end
-
+              computed = compute_range_value(
+                expr.func, series, left, right, eff_eval_ns, extra_param,
+                use_cursor_deque: true, cursor: cursor
+              )
               if v = computed
                 res_lbls = series.labels.dup
                 res_lbls.delete("__name__")
@@ -1244,13 +1708,491 @@ module Querious
               end
             end
             out
+          when SubqueryExpr
+            series_list, eff_eval_ns = eval_subquery(range_arg, eval_ns, cancel, ctx)
+            out = [] of InstantSample
+            series_list.each do |series|
+              n = series.timestamps.size
+              next if n <= 0
+              computed = compute_range_value(
+                expr.func, series, 0, n, eff_eval_ns, extra_param,
+                use_cursor_deque: false, cursor: nil
+              )
+              if v = computed
+                res_lbls = series.labels.dup
+                res_lbls.delete("__name__")
+                out << InstantSample.new(res_lbls, eval_sec, v)
+              end
+            end
+            out
+          else
+            raise ParseError.new("#{expr.func} requires a range vector or subquery argument")
+          end
+        end
+
+        private def compute_range_value(
+          func : String,
+          series : CachedSeries,
+          left : Int32,
+          right : Int32,
+          eff_eval_ns : Int64,
+          extra_param : Float64,
+          use_cursor_deque : Bool = false,
+          cursor : WindowCursor? = nil,
+        ) : Float64?
+          count = right - left
+          return nil if count <= 0
+          ts = series.timestamps
+          vals = series.values
+
+          case func
+          when "rate"
+            if count >= 2
+              dt_ns = ts[right - 1] - ts[left]
+              if dt_ns > 0_i64
+                if inc = series.range_increase(left, right)
+                  inc / (dt_ns.to_f64 / 1_000_000_000.0)
+                end
+              end
+            end
+          when "irate"
+            if count >= 2
+              dt_ns = ts[right - 1] - ts[right - 2]
+              if dt_ns > 0_i64
+                prev = vals[right - 2]
+                curr = vals[right - 1]
+                diff = curr < prev ? curr : (curr - prev)
+                diff / (dt_ns.to_f64 / 1_000_000_000.0)
+              end
+            end
+          when "increase"
+            series.range_increase(left, right)
+          when "delta"
+            count >= 2 ? (vals[right - 1] - vals[left]) : nil
+          when "idelta"
+            count >= 2 ? (vals[right - 1] - vals[right - 2]) : nil
+          when "avg_over_time"
+            series.range_sum(left, right) / count.to_f64
+          when "sum_over_time"
+            series.range_sum(left, right)
+          when "min_over_time"
+            if use_cursor_deque && !series.has_non_finite? && (cur = cursor) && !cur.deque.empty?
+              vals[cur.deque.first]
+            else
+              m = vals[left]
+              i = left + 1
+              while i < right
+                v = vals[i]
+                m = v if m.nan? || (!v.nan? && v < m)
+                i += 1
+              end
+              m
+            end
+          when "max_over_time"
+            if use_cursor_deque && !series.has_non_finite? && (cur = cursor) && !cur.deque.empty?
+              vals[cur.deque.first]
+            else
+              m = vals[left]
+              i = left + 1
+              while i < right
+                v = vals[i]
+                m = v if m.nan? || (!v.nan? && v > m)
+                i += 1
+              end
+              m
+            end
+          when "count_over_time"
+            count.to_f64
+          when "last_over_time"
+            vals[right - 1]
+          when "present_over_time"
+            1.0
+          when "stddev_over_time", "stdvar_over_time"
+            mean = series.range_sum(left, right) / count.to_f64
+            var_sum = 0.0
+            i = left
+            while i < right
+              d = vals[i] - mean
+              var_sum += d * d
+              i += 1
+            end
+            variance = var_sum / count.to_f64
+            func == "stdvar_over_time" ? variance : Math.sqrt(variance)
+          when "quantile_over_time"
+            slice = Array(Float64).new(count) { |k| vals[left + k] }
+            compute_quantile(extra_param, slice)
+          when "changes"
+            cnt = 0.0
+            prev = vals[left]
+            i = left + 1
+            while i < right
+              curr = vals[i]
+              if curr != prev && !(curr.nan? && prev.nan?)
+                cnt += 1.0
+              end
+              prev = curr
+              i += 1
+            end
+            cnt
+          when "resets"
+            cnt = 0.0
+            prev = vals[left]
+            i = left + 1
+            while i < right
+              curr = vals[i]
+              cnt += 1.0 if curr < prev
+              prev = curr
+              i += 1
+            end
+            cnt
+          when "deriv"
+            if count >= 2
+              t0 = ts[left]
+              sum_x = 0.0
+              sum_y = 0.0
+              i = left
+              while i < right
+                sum_x += (ts[i] - t0).to_f64 / 1_000_000_000.0
+                sum_y += vals[i]
+                i += 1
+              end
+              n_f = count.to_f64
+              mean_x = sum_x / n_f
+              mean_y = sum_y / n_f
+              cov_xy = 0.0
+              var_x = 0.0
+              i = left
+              while i < right
+                dx = (ts[i] - t0).to_f64 / 1_000_000_000.0 - mean_x
+                dy = vals[i] - mean_y
+                cov_xy += dx * dy
+                var_x += dx * dx
+                i += 1
+              end
+              var_x == 0.0 ? Float64::NAN : (cov_xy / var_x)
+            end
+          when "predict_linear"
+            if count >= 2
+              t0 = ts[left]
+              sum_x = 0.0
+              sum_y = 0.0
+              i = left
+              while i < right
+                sum_x += (ts[i] - t0).to_f64 / 1_000_000_000.0
+                sum_y += vals[i]
+                i += 1
+              end
+              n_f = count.to_f64
+              mean_x = sum_x / n_f
+              mean_y = sum_y / n_f
+              cov_xy = 0.0
+              var_x = 0.0
+              i = left
+              while i < right
+                dx = (ts[i] - t0).to_f64 / 1_000_000_000.0 - mean_x
+                dy = vals[i] - mean_y
+                cov_xy += dx * dy
+                var_x += dx * dx
+                i += 1
+              end
+              if var_x == 0.0
+                Float64::NAN
+              else
+                slope = cov_xy / var_x
+                x_target = (eff_eval_ns - t0).to_f64 / 1_000_000_000.0 + extra_param
+                mean_y + slope * (x_target - mean_x)
+              end
+            end
+          else
+            nil
+          end
+        end
+
+        private def compute_quantile(q : Float64, vals : Array(Float64)) : Float64
+          return Float64::NAN if q.nan?
+          return -Float64::INFINITY if q < 0.0
+          return Float64::INFINITY if q > 1.0
+          clean = vals.reject(&.nan?)
+          return Float64::NAN if clean.empty?
+          clean.sort!
+          n = clean.size
+          return clean[0] if n == 1
+          rank = q * (n - 1).to_f64
+          lo = rank.floor.to_i32
+          hi = Math.min(lo + 1, n - 1)
+          frac = rank - lo.to_f64
+          clean[lo] + frac * (clean[hi] - clean[lo])
+        end
+
+        private def round_promql(v : Float64, to_nearest : Float64) : Float64
+          return v if v.nan? || v.infinite?
+          return Float64::NAN if to_nearest.nan?
+          return v if to_nearest == 0.0
+          step = to_nearest.abs
+          if step >= 1.0
+            (v / step + 0.5).floor * step
+          else
+            inv = 1.0 / step
+            (v * inv + 0.5).floor / inv
+          end
+        end
+
+        private def extract_absent_labels(sel : VectorSelector) : Hash(String, String)
+          name_counts = {} of String => Int32
+          sel.matchers.each do |m|
+            next if m.name == "__name__"
+            name_counts[m.name] = (name_counts[m.name]? || 0) + 1
+          end
+          lbls = {} of String => String
+          sel.matchers.each do |m|
+            next unless m.op.eq?
+            next if m.name == "__name__" || m.value.empty?
+            next unless name_counts[m.name]? == 1
+            lbls[m.name] = m.value
+          end
+          lbls
+        end
+
+        private def eval_scalar_arg(
+          arg : Expr,
+          eval_ns : Int64,
+          eval_sec : Float64,
+          cancel : CancellationToken,
+          ctx : RangeEvalContext,
+          desc : String,
+        ) : Float64
+          vec = eval_expr_cached(arg, eval_ns, eval_sec, cancel, ctx)
+          raise ParseError.new("#{desc} must be a scalar") if vec.empty?
+          vec[0].value
+        end
+
+        private def map_instant_vector(
+          vec : Array(InstantSample),
+          eval_sec : Float64,
+          & : Float64 -> Float64
+        ) : Array(InstantSample)
+          out = Array(InstantSample).new(vec.size)
+          vec.each do |s|
+            lbls = s.labels.dup
+            lbls.delete("__name__")
+            out << InstantSample.new(lbls, eval_sec, yield s.value)
+          end
+          out
+        end
+
+        private def eval_call_cached(
+          expr : CallExpr,
+          eval_ns : Int64,
+          eval_sec : Float64,
+          cancel : CancellationToken,
+          ctx : RangeEvalContext,
+        ) : Array(InstantSample)
+          case expr.func
+          when "rate", "irate", "increase", "delta", "idelta",
+               "avg_over_time", "sum_over_time", "min_over_time", "max_over_time", "count_over_time",
+               "last_over_time", "present_over_time", "stddev_over_time", "stdvar_over_time",
+               "changes", "resets", "deriv"
+            unless expr.args.size == 1
+              raise ParseError.new("#{expr.func} requires a single range vector argument")
+            end
+            eval_range_call(expr, expr.args[0], eval_ns, eval_sec, cancel, ctx)
+          when "quantile_over_time"
+            unless expr.args.size == 2
+              raise ParseError.new("quantile_over_time expects 2 arguments (quantile, range_vector)")
+            end
+            q = eval_scalar_arg(expr.args[0], eval_ns, eval_sec, cancel, ctx, "quantile_over_time first argument")
+            eval_range_call(expr, expr.args[1], eval_ns, eval_sec, cancel, ctx, extra_param: q)
+          when "predict_linear"
+            unless expr.args.size == 2
+              raise ParseError.new("predict_linear expects 2 arguments (range_vector, t)")
+            end
+            t = eval_scalar_arg(expr.args[1], eval_ns, eval_sec, cancel, ctx, "predict_linear second argument")
+            eval_range_call(expr, expr.args[0], eval_ns, eval_sec, cancel, ctx, extra_param: t)
+          when "absent_over_time"
+            unless expr.args.size == 1
+              raise ParseError.new("absent_over_time expects 1 range vector argument")
+            end
+            arg = expr.args[0]
+            present = eval_range_call(CallExpr.new("present_over_time", [arg]), arg, eval_ns, eval_sec, cancel, ctx)
+            return [] of InstantSample unless present.empty?
+            lbls = arg.is_a?(MatrixSelector) ? extract_absent_labels(arg.selector) : ({} of String => String)
+            [InstantSample.new(lbls, eval_sec, 1.0)]
+          when "absent"
+            unless expr.args.size == 1
+              raise ParseError.new("absent expects 1 argument")
+            end
+            vec = eval_expr_cached(expr.args[0], eval_ns, eval_sec, cancel, ctx)
+            return [] of InstantSample unless vec.empty?
+            arg = expr.args[0]
+            lbls = arg.is_a?(VectorSelector) ? extract_absent_labels(arg) : ({} of String => String)
+            [InstantSample.new(lbls, eval_sec, 1.0)]
+          when "clamp"
+            unless expr.args.size == 3
+              raise ParseError.new("clamp expects 3 arguments (vector, min, max)")
+            end
+            vec = eval_expr_cached(expr.args[0], eval_ns, eval_sec, cancel, ctx)
+            min_v = eval_scalar_arg(expr.args[1], eval_ns, eval_sec, cancel, ctx, "clamp min argument")
+            max_v = eval_scalar_arg(expr.args[2], eval_ns, eval_sec, cancel, ctx, "clamp max argument")
+            return [] of InstantSample if min_v > max_v
+            map_instant_vector(vec, eval_sec) do |v|
+              if min_v.nan? || max_v.nan?
+                Float64::NAN
+              elsif v.nan?
+                Float64::NAN
+              elsif v < min_v
+                min_v
+              elsif v > max_v
+                max_v
+              else
+                v
+              end
+            end
+          when "clamp_min"
+            unless expr.args.size == 2
+              raise ParseError.new("clamp_min expects 2 arguments (vector, min)")
+            end
+            vec = eval_expr_cached(expr.args[0], eval_ns, eval_sec, cancel, ctx)
+            min_v = eval_scalar_arg(expr.args[1], eval_ns, eval_sec, cancel, ctx, "clamp_min min argument")
+            map_instant_vector(vec, eval_sec) do |v|
+              if min_v.nan? || v.nan?
+                Float64::NAN
+              else
+                v < min_v ? min_v : v
+              end
+            end
+          when "clamp_max"
+            unless expr.args.size == 2
+              raise ParseError.new("clamp_max expects 2 arguments (vector, max)")
+            end
+            vec = eval_expr_cached(expr.args[0], eval_ns, eval_sec, cancel, ctx)
+            max_v = eval_scalar_arg(expr.args[1], eval_ns, eval_sec, cancel, ctx, "clamp_max max argument")
+            map_instant_vector(vec, eval_sec) do |v|
+              if max_v.nan? || v.nan?
+                Float64::NAN
+              else
+                v > max_v ? max_v : v
+              end
+            end
+          when "abs"
+            raise ParseError.new("abs expects 1 argument") unless expr.args.size == 1
+            map_instant_vector(eval_expr_cached(expr.args[0], eval_ns, eval_sec, cancel, ctx), eval_sec, &.abs)
+          when "ceil"
+            raise ParseError.new("ceil expects 1 argument") unless expr.args.size == 1
+            map_instant_vector(eval_expr_cached(expr.args[0], eval_ns, eval_sec, cancel, ctx), eval_sec, &.ceil)
+          when "floor"
+            raise ParseError.new("floor expects 1 argument") unless expr.args.size == 1
+            map_instant_vector(eval_expr_cached(expr.args[0], eval_ns, eval_sec, cancel, ctx), eval_sec, &.floor)
+          when "round"
+            unless expr.args.size == 1 || expr.args.size == 2
+              raise ParseError.new("round expects 1 or 2 arguments (vector[, to_nearest])")
+            end
+            vec = eval_expr_cached(expr.args[0], eval_ns, eval_sec, cancel, ctx)
+            to_nearest = expr.args.size == 2 ? eval_scalar_arg(expr.args[1], eval_ns, eval_sec, cancel, ctx, "round second argument") : 1.0
+            map_instant_vector(vec, eval_sec) { |v| round_promql(v, to_nearest) }
+          when "sgn"
+            raise ParseError.new("sgn expects 1 argument") unless expr.args.size == 1
+            map_instant_vector(eval_expr_cached(expr.args[0], eval_ns, eval_sec, cancel, ctx), eval_sec) do |v|
+              if v.nan?
+                Float64::NAN
+              elsif v > 0.0
+                1.0
+              elsif v < 0.0
+                -1.0
+              else
+                0.0
+              end
+            end
+          when "sqrt"
+            raise ParseError.new("sqrt expects 1 argument") unless expr.args.size == 1
+            map_instant_vector(eval_expr_cached(expr.args[0], eval_ns, eval_sec, cancel, ctx), eval_sec) do |v|
+              v < 0.0 ? Float64::NAN : Math.sqrt(v)
+            end
+          when "ln"
+            raise ParseError.new("ln expects 1 argument") unless expr.args.size == 1
+            map_instant_vector(eval_expr_cached(expr.args[0], eval_ns, eval_sec, cancel, ctx), eval_sec) do |v|
+              if v.nan? || v < 0.0
+                Float64::NAN
+              elsif v == 0.0
+                -Float64::INFINITY
+              else
+                Math.log(v)
+              end
+            end
+          when "log2"
+            raise ParseError.new("log2 expects 1 argument") unless expr.args.size == 1
+            map_instant_vector(eval_expr_cached(expr.args[0], eval_ns, eval_sec, cancel, ctx), eval_sec) do |v|
+              if v.nan? || v < 0.0
+                Float64::NAN
+              elsif v == 0.0
+                -Float64::INFINITY
+              else
+                Math.log2(v)
+              end
+            end
+          when "log10"
+            raise ParseError.new("log10 expects 1 argument") unless expr.args.size == 1
+            map_instant_vector(eval_expr_cached(expr.args[0], eval_ns, eval_sec, cancel, ctx), eval_sec) do |v|
+              if v.nan? || v < 0.0
+                Float64::NAN
+              elsif v == 0.0
+                -Float64::INFINITY
+              else
+                Math.log10(v)
+              end
+            end
+          when "exp"
+            raise ParseError.new("exp expects 1 argument") unless expr.args.size == 1
+            map_instant_vector(eval_expr_cached(expr.args[0], eval_ns, eval_sec, cancel, ctx), eval_sec) { |v| Math.exp(v) }
+          when "scalar"
+            raise ParseError.new("scalar expects 1 argument") unless expr.args.size == 1
+            vec = eval_expr_cached(expr.args[0], eval_ns, eval_sec, cancel, ctx)
+            val = vec.size == 1 ? vec[0].value : Float64::NAN
+            [InstantSample.new({} of String => String, eval_sec, val)]
+          when "vector"
+            raise ParseError.new("vector expects 1 argument") unless expr.args.size == 1
+            val = eval_scalar_arg(expr.args[0], eval_ns, eval_sec, cancel, ctx, "vector argument")
+            [InstantSample.new({} of String => String, eval_sec, val)]
+          when "time"
+            raise ParseError.new("time expects 0 arguments") unless expr.args.empty?
+            [InstantSample.new({} of String => String, eval_sec, eval_sec)]
+          when "pi"
+            raise ParseError.new("pi expects 0 arguments") unless expr.args.empty?
+            [InstantSample.new({} of String => String, eval_sec, Math::PI)]
+          when "sort"
+            raise ParseError.new("sort expects 1 argument") unless expr.args.size == 1
+            vec = eval_expr_cached(expr.args[0], eval_ns, eval_sec, cancel, ctx)
+            vec.sort do |a, b|
+              if a.value.nan? && b.value.nan?
+                label_set_key(a.labels) <=> label_set_key(b.labels)
+              elsif a.value.nan?
+                1
+              elsif b.value.nan?
+                -1
+              else
+                cmp = (a.value <=> b.value) || 0
+                cmp == 0 ? (label_set_key(a.labels) <=> label_set_key(b.labels)) : cmp
+              end
+            end
+          when "sort_desc"
+            raise ParseError.new("sort_desc expects 1 argument") unless expr.args.size == 1
+            vec = eval_expr_cached(expr.args[0], eval_ns, eval_sec, cancel, ctx)
+            vec.sort do |a, b|
+              if a.value.nan? && b.value.nan?
+                label_set_key(a.labels) <=> label_set_key(b.labels)
+              elsif a.value.nan?
+                1
+              elsif b.value.nan?
+                -1
+              else
+                cmp = (b.value <=> a.value) || 0
+                cmp == 0 ? (label_set_key(a.labels) <=> label_set_key(b.labels)) : cmp
+              end
+            end
           when "histogram_quantile"
             unless expr.args.size == 2
               raise ParseError.new("histogram_quantile expects 2 arguments (phi, vector)")
             end
-            phi_vec = eval_expr_cached(expr.args[0], eval_ns, eval_sec, cancel, ctx)
-            raise ParseError.new("histogram_quantile first argument must be a scalar") if phi_vec.empty?
-            phi = phi_vec[0].value
+            phi = eval_scalar_arg(expr.args[0], eval_ns, eval_sec, cancel, ctx, "histogram_quantile first argument")
 
             vec = eval_expr_cached(expr.args[1], eval_ns, eval_sec, cancel, ctx)
             # Group buckets by all labels except `le` and `__name__`
@@ -1258,7 +2200,14 @@ module Querious
             vec.each do |s|
               le_str = s.labels["le"]?
               next unless le_str
-              bound = le_str == "+Inf" ? Float64::INFINITY : (le_str.to_f64? || next)
+              le_low = le_str.downcase
+              bound = if le_low == "+inf" || le_low == "inf"
+                        Float64::INFINITY
+                      elsif le_low == "-inf"
+                        -Float64::INFINITY
+                      else
+                        le_str.to_f64? || next
+                      end
               grp_lbls = s.labels.dup
               grp_lbls.delete("le")
               grp_lbls.delete("__name__")
@@ -1273,12 +2222,24 @@ module Querious
 
             out = [] of InstantSample
             groups.each_value do |(grp_lbls, buckets)|
-              buckets.sort_by!(&.[0])
+              if phi.nan?
+                out << InstantSample.new(grp_lbls, eval_sec, Float64::NAN)
+                next
+              elsif phi < 0.0
+                out << InstantSample.new(grp_lbls, eval_sec, -Float64::INFINITY)
+                next
+              elsif phi > 1.0
+                out << InstantSample.new(grp_lbls, eval_sec, Float64::INFINITY)
+                next
+              elsif buckets.size < 2 || buckets.any? { |(_, c)| c.nan? }
+                out << InstantSample.new(grp_lbls, eval_sec, Float64::NAN)
+                next
+              end
+              buckets.sort! { |a, b| (a[0] <=> b[0]) || 0 }
               bounds = buckets.map(&.[0])
               counts = buckets.map(&.[1])
-              if qv = Functions.histogram_quantile(phi, bounds, counts)
-                out << InstantSample.new(grp_lbls, eval_sec, qv)
-              end
+              qv = Functions.histogram_quantile(phi, bounds, counts) || Float64::NAN
+              out << InstantSample.new(grp_lbls, eval_sec, qv)
             end
             out
           else
@@ -1294,22 +2255,50 @@ module Querious
           ctx : RangeEvalContext,
         ) : Array(InstantSample)
           input = eval_expr_cached(expr.expr, eval_ns, eval_sec, cancel, ctx)
-          groups = {} of String => {Hash(String, String), Array(Float64)}
 
-          input.each do |s|
-            grp_lbls = {} of String => String
-            if expr.without?
-              s.labels.each do |k, v|
-                next if k == "__name__" || expr.grouping.includes?(k)
-                grp_lbls[k] = v
+          # `topk` / `bottomk` preserve original series labels and return up to `k` series per group
+          if expr.op == "topk" || expr.op == "bottomk"
+            param_expr = expr.param || raise ParseError.new("#{expr.op} requires a scalar k parameter")
+            k_val = eval_scalar_arg(param_expr, eval_ns, eval_sec, cancel, ctx, "#{expr.op} parameter")
+            return [] of InstantSample if k_val.nan? || k_val < 1.0
+            k = k_val >= Int32::MAX.to_f64 ? Int32::MAX : k_val.to_i32
+
+            sample_groups = {} of String => Array(InstantSample)
+            input.each do |s|
+              grp_lbls = group_labels_for(s.labels, expr.grouping, expr.without?)
+              key = label_set_key(grp_lbls)
+              list = sample_groups[key]?
+              unless list
+                list = [] of InstantSample
+                sample_groups[key] = list
               end
-            else
-              expr.grouping.each do |k|
-                if v = s.labels[k]?
-                  grp_lbls[k] = v
-                end
+              list << s
+            end
+
+            desc = expr.op == "topk"
+            topk_out = [] of InstantSample
+            sample_groups.each_value do |list|
+              valid = list.reject { |s| s.value.nan? }
+              valid.sort! do |a, b|
+                cmp = desc ? ((b.value <=> a.value) || 0) : ((a.value <=> b.value) || 0)
+                cmp == 0 ? (label_set_key(a.labels) <=> label_set_key(b.labels)) : cmp
+              end
+              valid.first(k).each do |s|
+                topk_out << InstantSample.new(s.labels.dup, eval_sec, s.value)
               end
             end
+            return topk_out
+          end
+
+          quantile_phi = 0.0
+          if expr.op == "quantile"
+            param_expr = expr.param || raise ParseError.new("quantile requires a scalar phi parameter")
+            quantile_phi = eval_scalar_arg(param_expr, eval_ns, eval_sec, cancel, ctx, "quantile parameter")
+          end
+
+          groups = {} of String => {Hash(String, String), Array(Float64)}
+          input.each do |s|
+            grp_lbls = group_labels_for(s.labels, expr.grouping, expr.without?)
             key = label_set_key(grp_lbls)
             entry = groups[key]?
             unless entry
@@ -1323,16 +2312,66 @@ module Querious
           groups.each_value do |(grp_lbls, vals)|
             next if vals.empty?
             agg = case expr.op
-                  when "sum"   then vals.sum
-                  when "avg"   then vals.sum / vals.size.to_f64
-                  when "min"   then vals.min
-                  when "max"   then vals.max
+                  when "sum" then vals.sum
+                  when "avg" then vals.sum / vals.size.to_f64
+                  when "min"
+                    m = vals[0]
+                    vals.each { |v| m = v if m.nan? || (!v.nan? && v < m) }
+                    m
+                  when "max"
+                    m = vals[0]
+                    vals.each { |v| m = v if m.nan? || (!v.nan? && v > m) }
+                    m
                   when "count" then vals.size.to_f64
-                  else              raise ParseError.new("Unsupported aggregation op: #{expr.op}")
+                  when "group" then 1.0
+                  when "stddev", "stdvar"
+                    mean = vals.sum / vals.size.to_f64
+                    var_sum = 0.0
+                    vals.each { |v| d = v - mean; var_sum += d * d }
+                    variance = var_sum / vals.size.to_f64
+                    expr.op == "stdvar" ? variance : Math.sqrt(variance)
+                  when "quantile"
+                    compute_quantile(quantile_phi, vals)
+                  else
+                    raise ParseError.new("Unsupported aggregation op: #{expr.op}")
                   end
             out << InstantSample.new(grp_lbls, eval_sec, agg)
           end
           out
+        end
+
+        private def group_labels_for(
+          labels : Hash(String, String),
+          grouping : Array(String),
+          without : Bool,
+        ) : Hash(String, String)
+          grp_lbls = {} of String => String
+          if without
+            labels.each do |k, v|
+              next if k == "__name__" || grouping.includes?(k)
+              grp_lbls[k] = v
+            end
+          else
+            grouping.each do |k|
+              if v = labels[k]?
+                grp_lbls[k] = v
+              end
+            end
+          end
+          grp_lbls
+        end
+
+        private def is_scalar_expr?(expr : Expr) : Bool
+          case expr
+          when NumberLit
+            true
+          when CallExpr
+            expr.func == "scalar" || expr.func == "time" || expr.func == "pi"
+          when BinaryExpr
+            is_scalar_expr?(expr.lhs) && is_scalar_expr?(expr.rhs)
+          else
+            false
+          end
         end
 
         private def eval_binary_cached(
@@ -1345,71 +2384,224 @@ module Querious
           left = eval_expr_cached(expr.lhs, eval_ns, eval_sec, cancel, ctx)
           right = eval_expr_cached(expr.rhs, eval_ns, eval_sec, cancel, ctx)
 
-          left_scalar = expr.lhs.is_a?(NumberLit) && left.size == 1
-          right_scalar = expr.rhs.is_a?(NumberLit) && right.size == 1
+          matching = expr.matching
+          is_comp = comparison_op?(expr.op)
+          ret_bool = matching.return_bool?
+          drop_name = !is_comp || ret_bool
 
-          out = [] of InstantSample
+          left_scalar = is_scalar_expr?(expr.lhs) && left.size == 1
+          right_scalar = is_scalar_expr?(expr.rhs) && right.size == 1
+
+          results = [] of InstantSample
           if left_scalar && right_scalar
-            if v = apply_binary(expr.op, left[0].value, right[0].value)
-              out << InstantSample.new({} of String => String, eval_sec, v)
+            if v = apply_binary(expr.op, left[0].value, right[0].value, ret_bool)
+              results << InstantSample.new({} of String => String, eval_sec, v)
             end
+            return results
           elsif right_scalar
             rv = right[0].value
             left.each do |l|
-              if v = apply_binary(expr.op, l.value, rv)
+              if v = apply_binary(expr.op, l.value, rv, ret_bool)
                 lbls = l.labels.dup
-                lbls.delete("__name__") unless comparison_op?(expr.op)
-                out << InstantSample.new(lbls, eval_sec, v)
+                lbls.delete("__name__") if drop_name
+                results << InstantSample.new(lbls, eval_sec, v)
               end
             end
+            return results
           elsif left_scalar
             lv = left[0].value
             right.each do |r|
-              if v = apply_binary(expr.op, lv, r.value)
+              v = if is_comp && !ret_bool
+                    compare_values(expr.op, lv, r.value) ? r.value : nil
+                  else
+                    apply_binary(expr.op, lv, r.value, ret_bool)
+                  end
+              if val = v
                 lbls = r.labels.dup
-                lbls.delete("__name__") unless comparison_op?(expr.op)
-                out << InstantSample.new(lbls, eval_sec, v)
+                lbls.delete("__name__") if drop_name
+                results << InstantSample.new(lbls, eval_sec, val)
               end
             end
-          else
-            # Vector-to-vector matching on identical non-`__name__` label sets
-            right_map = {} of String => InstantSample
-            right.each do |r|
-              rk = label_set_key_without_name(r.labels)
-              right_map[rk] = r
-            end
+            return results
+          end
+
+          # Vector-to-vector set operators (`and`, `or`, `unless`)
+          case expr.op
+          when "and"
+            right_keys = Set(String).new
+            right.each { |r| right_keys.add(vector_match_key(r.labels, matching)) }
             left.each do |l|
-              lk = label_set_key_without_name(l.labels)
-              if r = right_map[lk]?
-                if v = apply_binary(expr.op, l.value, r.value)
-                  lbls = l.labels.dup
-                  lbls.delete("__name__")
-                  out << InstantSample.new(lbls, eval_sec, v)
+              if right_keys.includes?(vector_match_key(l.labels, matching))
+                results << InstantSample.new(l.labels.dup, eval_sec, l.value)
+              end
+            end
+            return results
+          when "unless"
+            right_keys = Set(String).new
+            right.each { |r| right_keys.add(vector_match_key(r.labels, matching)) }
+            left.each do |l|
+              unless right_keys.includes?(vector_match_key(l.labels, matching))
+                results << InstantSample.new(l.labels.dup, eval_sec, l.value)
+              end
+            end
+            return results
+          when "or"
+            left_keys = Set(String).new
+            left.each do |l|
+              left_keys.add(vector_match_key(l.labels, matching))
+              results << InstantSample.new(l.labels.dup, eval_sec, l.value)
+            end
+            right.each do |r|
+              unless left_keys.includes?(vector_match_key(r.labels, matching))
+                results << InstantSample.new(r.labels.dup, eval_sec, r.value)
+              end
+            end
+            return results
+          end
+
+          # Vector-to-vector arithmetic & comparison with `on`/`ignoring`/`group_left`/`group_right`
+          left_groups = {} of String => Array(InstantSample)
+          left.each do |l|
+            lk = vector_match_key(l.labels, matching)
+            (left_groups[lk] ||= [] of InstantSample) << l
+          end
+          right_groups = {} of String => Array(InstantSample)
+          right.each do |r|
+            rk = vector_match_key(r.labels, matching)
+            (right_groups[rk] ||= [] of InstantSample) << r
+          end
+
+          left_groups.each do |key, l_list|
+            r_list = right_groups[key]?
+            next unless r_list
+
+            case matching.cardinality
+            when VectorMatchCardinality::OneToOne
+              if l_list.size > 1 || r_list.size > 1
+                raise Querious::Error.new("found duplicate series for the match group; use group_left or group_right")
+              end
+            when VectorMatchCardinality::ManyToOne
+              if r_list.size > 1
+                raise Querious::Error.new("found duplicate series for the match group on the right-hand side of group_left")
+              end
+            when VectorMatchCardinality::OneToMany
+              if l_list.size > 1
+                raise Querious::Error.new("found duplicate series for the match group on the left-hand side of group_right")
+              end
+            end
+
+            l_list.each do |l|
+              r_list.each do |r|
+                if v = apply_binary(expr.op, l.value, r.value, ret_bool)
+                  res_lbls = build_binary_result_labels(l.labels, r.labels, matching, drop_name)
+                  results << InstantSample.new(res_lbls, eval_sec, v)
                 end
               end
             end
           end
-          out
+
+          results
+        end
+
+        private def vector_match_key(labels : Hash(String, String), matching : VectorMatching) : String
+          String.build do |io|
+            if matching.on?
+              matching.matching_labels.sort.each do |k|
+                v = labels[k]? || ""
+                io << k << '=' << v << '\0'
+              end
+            else
+              labels.keys.sort.each do |k|
+                next if k == "__name__"
+                next if matching.matching_labels.includes?(k)
+                v = labels[k]
+                next if v.empty?
+                io << k << '=' << v << '\0'
+              end
+            end
+          end
+        end
+
+        private def build_binary_result_labels(
+          lhs : Hash(String, String),
+          rhs : Hash(String, String),
+          matching : VectorMatching,
+          drop_name : Bool,
+        ) : Hash(String, String)
+          case matching.cardinality
+          when VectorMatchCardinality::ManyToOne
+            lbls = lhs.dup
+            lbls.delete("__name__") if drop_name
+            matching.include_labels.each do |inc|
+              if rv = rhs[inc]?
+                lbls[inc] = rv unless rv.empty?
+              end
+            end
+            lbls
+          when VectorMatchCardinality::OneToMany
+            lbls = rhs.dup
+            lbls.delete("__name__") if drop_name
+            matching.include_labels.each do |inc|
+              if lv = lhs[inc]?
+                lbls[inc] = lv unless lv.empty?
+              end
+            end
+            lbls
+          else
+            # OneToOne
+            if matching.on?
+              lbls = {} of String => String
+              if !drop_name && (name = lhs["__name__"]?)
+                lbls["__name__"] = name
+              end
+              matching.matching_labels.each do |k|
+                if v = lhs[k]?
+                  lbls[k] = v unless v.empty?
+                end
+              end
+              lbls
+            else
+              lbls = lhs.dup
+              lbls.delete("__name__") if drop_name
+              matching.matching_labels.each { |k| lbls.delete(k) }
+              lbls
+            end
+          end
         end
 
         private def comparison_op?(op : String) : Bool
           op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">="
         end
 
-        private def apply_binary(op : String, a : Float64, b : Float64) : Float64?
+        private def compare_values(op : String, a : Float64, b : Float64) : Bool
           case op
-          when "+"  then a + b
-          when "-"  then a - b
-          when "*"  then a * b
-          when "/"  then b == 0.0 ? Float64::NAN : (a / b)
-          when "%"  then b == 0.0 ? Float64::NAN : (a % b)
-          when "==" then a == b ? a : nil
-          when "!=" then a != b ? a : nil
-          when "<"  then a < b ? a : nil
-          when "<=" then a <= b ? a : nil
-          when ">"  then a > b ? a : nil
-          when ">=" then a >= b ? a : nil
-          else           raise ParseError.new("Unsupported binary op: #{op}")
+          when "==" then a == b
+          when "!=" then a != b
+          when "<"  then a < b
+          when "<=" then a <= b
+          when ">"  then a > b
+          when ">=" then a >= b
+          else           false
+          end
+        end
+
+        private def apply_binary(op : String, a : Float64, b : Float64, return_bool : Bool = false) : Float64?
+          case op
+          when "+" then a + b
+          when "-" then a - b
+          when "*" then a * b
+          when "/" then a / b
+          when "%" then b == 0.0 ? Float64::NAN : (a - (a / b).trunc * b)
+          when "^" then a ** b
+          when "==", "!=", "<", "<=", ">", ">="
+            cond = compare_values(op, a, b)
+            if return_bool
+              cond ? 1.0 : 0.0
+            else
+              cond ? a : nil
+            end
+          else
+            raise ParseError.new("Unsupported binary op: #{op}")
           end
         end
 
@@ -1951,6 +3143,7 @@ module Querious
       # - `GET|POST /api/v1/labels`
       # - `GET /api/v1/label/:name/values`
       # - `GET|POST /api/v1/series`
+      # - `GET /api/v1/metadata`
       class HttpApiHandler
         DEFAULT_MAX_BODY_BYTES = 4_i64 * 1024_i64 * 1024_i64
 
@@ -1994,6 +3187,9 @@ module Querious
               end
             end
             true
+          when "/api/v1/metadata"
+            handle_metadata(req, res, tenant_id, cancellation)
+            true
           else
             if m = /\A\/api\/v1\/label\/([^\/]+)\/values\z/.match(path)
               label_name = URI.decode(m[1])
@@ -2016,6 +3212,49 @@ module Querious
         rescue ex : Querious::Error
           write_error(res, HTTP::Status::UNPROCESSABLE_ENTITY, "execution", ex.message || ex.class.name)
           true
+        end
+
+        private def handle_metadata(
+          req : HTTP::Request,
+          res : HTTP::Server::Response,
+          tenant_id : String?,
+          cancel : CancellationToken,
+        ) : Nil
+          params = extract_params(req)
+          metric = params["metric"]?.try(&.strip)
+          limit : Int32? = nil
+          if raw_limit = params["limit"]?.try(&.strip)
+            unless raw_limit.empty?
+              limit = raw_limit.to_i32? || raise ArgumentError.new("Invalid limit: #{raw_limit.inspect}")
+            end
+          end
+          limit_per_metric : Int32? = nil
+          if raw_lpm = params["limit_per_metric"]?.try(&.strip)
+            unless raw_lpm.empty?
+              limit_per_metric = raw_lpm.to_i32? || raise ArgumentError.new("Invalid limit_per_metric: #{raw_lpm.inspect}")
+              raise ArgumentError.new("limit_per_metric must be >= 0") if limit_per_metric < 0
+            end
+          end
+
+          meta_map = @engine.metadata(metric: metric, limit: limit, tenant_id: tenant_id, cancellation: cancel)
+          write_success(res) do |json|
+            json.object do
+              meta_map.each do |name, entries|
+                capped = limit_per_metric ? entries.first(limit_per_metric) : entries
+                json.field name do
+                  json.array do
+                    capped.each do |entry|
+                      json.object do
+                        json.field "type", entry.metric_type
+                        json.field "help", entry.help
+                        json.field "unit", entry.unit
+                      end
+                    end
+                  end
+                end
+              end
+            end
+          end
         end
 
         private def handle_query(
