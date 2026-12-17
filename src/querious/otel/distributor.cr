@@ -453,6 +453,7 @@ module Querious
       getter retry_backoff : Time::Span
       getter forward_timeout : Time::Span
       getter? allow_local_fallback : Bool
+      getter auth_token : String?
 
       @route_replicas : RouteReplicasProc
       @configured_quorum : Int32?
@@ -477,6 +478,7 @@ module Querious
         @local_ingest : LocalIngestProc? = nil,
         @runtime_env : RuntimeEnv? = nil,
         @allow_local_fallback : Bool = true,
+        @auth_token : String? = nil,
       )
         raise ArgumentError.new("replication_factor must be >= 1") if @replication_factor < 1
         raise ArgumentError.new("max_retries must be >= 0") if @max_retries < 0
@@ -754,6 +756,11 @@ module Querious
             "X-Scope-OrgID"              => tenant_id,
             "X-Querious-Replica-Forward" => "1",
           }
+          if token = @auth_token
+            unless token.empty?
+              headers["Authorization"] = token.starts_with?("Bearer ") ? token : "Bearer #{token}"
+            end
+          end
           resp = client.post(uri.request_target, headers: headers, body: payload)
           unless resp.status_code >= 200 && resp.status_code < 300
             raise Querious::Error.new("Replica #{target.node_id} returned HTTP #{resp.status_code}: #{resp.body}")

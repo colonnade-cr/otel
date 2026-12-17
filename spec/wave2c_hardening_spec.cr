@@ -623,5 +623,95 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
       standalone.local_fallback_used?.should be_true
       standalone.events_accepted.should eq(7_i64)
     end
+
+    it "bounds PromQL HttpApiHandler POST form body size (HTTP 413) and sends Authorization + X-Querious-Replica-Forward in OtlpDistributor#http_forward" do
+      with_checked_pool do |pool|
+        # 1. PromQL::HttpApiHandler bounded POST body read
+        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+        engine = Querious::Otel::PromQL::Engine.new(session)
+        handler = Querious::Otel::PromQL::HttpApiHandler.new(engine, max_body_bytes: 32_i64)
+        handler.max_body_bytes.should eq(32_i64)
+
+        # Oversized POST body (> 32 bytes) -> HTTP 413 Payload Too Large!
+        big_body = "query=" + ("x" * 100)
+        io_big = IO::Memory.new
+        req_big = HTTP::Request.new(
+          "POST",
+          "/api/v1/query",
+          headers: HTTP::Headers{"Content-Type" => "application/x-www-form-urlencoded"},
+          body: big_body,
+        )
+        res_big = HTTP::Server::Response.new(io_big)
+        handler.handle?(req_big, res_big, tenant_id: "acme").should be_true
+        res_big.close
+        io_big.rewind
+        parsed_big = HTTP::Client::Response.from_io(io_big)
+        parsed_big.status_code.should eq(413)
+
+        # Small valid POST body (<= 32 bytes) -> HTTP 200 OK!
+        small_body = "query=42"
+        io_ok = IO::Memory.new
+        req_ok = HTTP::Request.new(
+          "POST",
+          "/api/v1/query",
+          headers: HTTP::Headers{"Content-Type" => "application/x-www-form-urlencoded"},
+          body: small_body,
+        )
+        res_ok = HTTP::Server::Response.new(io_ok)
+        handler.handle?(req_ok, res_ok, tenant_id: "acme").should be_true
+        res_ok.close
+        io_ok.rewind
+        parsed_ok = HTTP::Client::Response.from_io(io_ok)
+        parsed_ok.status_code.should eq(200)
+      end
+
+      # 2. OtlpDistributor#http_forward sends Authorization: Bearer and X-Querious-Replica-Forward: 1
+      captured_headers = [] of HTTP::Headers
+      srv = HTTP::Server.new do |ctx|
+        captured_headers << ctx.request.headers.dup
+        ctx.request.body.try(&.gets_to_end)
+        ctx.response.status = HTTP::Status::OK
+        ctx.response.print("{}")
+      end
+      addr = srv.bind_tcp("127.0.0.1", 0)
+      spawn { srv.listen rescue nil }
+      Fiber.yield
+
+      begin
+        target = Querious::Otel::ReplicaTarget.new("ingester-remote", "http://127.0.0.1:#{addr.port}")
+        router = ->(_t : String, _s : String, _k : String, _rf : Int32) { [target] }
+
+        # With auth_token configured
+        auth_dist = Querious::Otel::OtlpDistributor.new(
+          route_replicas: router,
+          replication_factor: 1,
+          max_retries: 0,
+          allow_local_fallback: false,
+          auth_token: "cluster-secret-42",
+        )
+        res1 = auth_dist.distribute!("acme", "traces", Bytes[1_u8, 2_u8, 3_u8])
+        res1.quorum_met?.should be_true
+        captured_headers.size.should eq(1)
+        captured_headers[0]["Authorization"]?.should eq("Bearer cluster-secret-42")
+        captured_headers[0]["X-Querious-Replica-Forward"]?.should eq("1")
+        captured_headers[0]["X-Scope-OrgID"]?.should eq("acme")
+
+        # Without auth_token: omits Authorization, still sends X-Querious-Replica-Forward: 1
+        no_auth_dist = Querious::Otel::OtlpDistributor.new(
+          route_replicas: router,
+          replication_factor: 1,
+          max_retries: 0,
+          allow_local_fallback: false,
+        )
+        res2 = no_auth_dist.distribute!("beta", "logs", Bytes[9_u8])
+        res2.quorum_met?.should be_true
+        captured_headers.size.should eq(2)
+        captured_headers[1]["Authorization"]?.should be_nil
+        captured_headers[1]["X-Querious-Replica-Forward"]?.should eq("1")
+        captured_headers[1]["X-Scope-OrgID"]?.should eq("beta")
+      ensure
+        srv.close rescue nil
+      end
+    end
   end
 end

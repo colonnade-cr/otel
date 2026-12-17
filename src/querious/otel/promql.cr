@@ -1952,9 +1952,15 @@ module Querious
       # - `GET /api/v1/label/:name/values`
       # - `GET|POST /api/v1/series`
       class HttpApiHandler
-        getter engine : Engine
+        DEFAULT_MAX_BODY_BYTES = 4_i64 * 1024_i64 * 1024_i64
 
-        def initialize(@engine : Engine)
+        getter engine : Engine
+        getter max_body_bytes : Int64
+
+        def initialize(
+          @engine : Engine,
+          @max_body_bytes : Int64 = DEFAULT_MAX_BODY_BYTES,
+        )
         end
 
         # Attempts to handle `req`. Returns `true` if the path matched a
@@ -1998,6 +2004,9 @@ module Querious
               false
             end
           end
+        rescue ex : PayloadTooLargeError
+          write_error(res, HTTP::Status::PAYLOAD_TOO_LARGE, "bad_data", ex.message || "request body too large")
+          true
         rescue ex : ParseError | ArgumentError
           write_error(res, HTTP::Status::BAD_REQUEST, "bad_data", ex.message || ex.class.name)
           true
@@ -2098,8 +2107,9 @@ module Querious
           if req.method == "POST"
             ct = (req.headers["Content-Type"]? || "").downcase
             if ct.includes?("application/x-www-form-urlencoded")
-              if body = req.body.try(&.gets_to_end)
-                URI::Params.parse(body).each { |k, v| params.add(k, v) }
+              if body_io = req.body
+                body_bytes = Compression.read_bounded(body_io, @max_body_bytes)
+                URI::Params.parse(String.new(body_bytes)).each { |k, v| params.add(k, v) }
               end
             end
           end
