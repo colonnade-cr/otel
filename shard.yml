@@ -21,3 +21,6 @@ dependencies:
   querious-metrics:
     github: querious-cr/metrics
     branch: main
+  querious-functions:
+    github: querious-cr/functions
+    branch: main

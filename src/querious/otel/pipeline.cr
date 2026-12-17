@@ -1,0 +1,494 @@
+require "digest/sha256"
+require "json"
+require "set"
+require "querious-metrics"
+require "./otlp_proto"
+require "./profiles"
+require "./series_store"
+
+module Querious
+  module Otel
+    # Configuration for the pre-storage PII Redaction / Scrubbing Processor.
+    struct PiiRedactionConfig
+      DEFAULT_REDACTED_KEYS = [
+        "password", "passwd", "secret", "token", "access_token", "refresh_token",
+        "api_key", "apikey", "authorization", "cookie", "set-cookie",
+        "credit_card", "card_number", "cvv", "ssn", "social_security",
+      ]
+
+      DEFAULT_PATTERNS = [
+        # Email addresses
+        /\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b/,
+        # US SSN (NNN-NN-NNNN)
+        /\b\d{3}-\d{2}-\d{4}\b/,
+        # Credit card numbers (13-19 digits with optional spaces/dashes)
+        /\b(?:\d[ -]*?){13,19}\b/,
+        # Bearer tokens
+        /\bBearer\s+[A-Za-z0-9\-._~+\/]+=*/i,
+      ]
+
+      getter redacted_keys : Set(String)
+      getter patterns : Array(Regex)
+      getter replacement : String
+
+      def initialize(
+        redacted_keys : Enumerable(String) = DEFAULT_REDACTED_KEYS,
+        @patterns : Array(Regex) = DEFAULT_PATTERNS,
+        @replacement : String = "[REDACTED]",
+      )
+        @redacted_keys = Set(String).new
+        redacted_keys.each { |k| @redacted_keys.add(k.downcase) }
+      end
+    end
+
+    # Scrubs sensitive keys and regex-matched PII from span/log/metric/profile
+    # attributes, resource attributes, and log bodies prior to storage.
+    class PiiRedactor
+      getter config : PiiRedactionConfig
+
+      def initialize(@config : PiiRedactionConfig = PiiRedactionConfig.new)
+      end
+
+      def redact_string(text : String) : String
+        return text if text.empty? || @config.patterns.empty?
+        out = text
+        @config.patterns.each do |re|
+          out = out.gsub(re, @config.replacement)
+        end
+        out
+      end
+
+      def redact_attributes_json(raw : String) : String
+        return raw if raw.empty? || raw == "{}"
+        parsed = JSON.parse(raw)
+        redacted = redact_json_any(parsed)
+        redacted.to_json
+      rescue JSON::ParseException
+        redact_string(raw)
+      end
+
+      def redact_span(span : OtelSpan) : OtelSpan
+        redacted_events = span.events.map do |ev|
+          OtelSpanEvent.new(
+            time_unix_nano: ev.time_unix_nano,
+            name: redact_string(ev.name),
+            attributes_json: redact_attributes_json(ev.attributes_json),
+            dropped_attributes_count: ev.dropped_attributes_count,
+          )
+        end
+
+        OtelSpan.new(
+          start_time_unix_nano: span.start_time_unix_nano,
+          end_time_unix_nano: span.end_time_unix_nano,
+          duration_ns: span.duration_ns,
+          service_name: span.service_name,
+          trace_id: span.trace_id,
+          span_id: span.span_id,
+          parent_span_id: span.parent_span_id,
+          name: span.name,
+          status_code: span.status_code,
+          attributes_json: redact_attributes_json(span.attributes_json),
+          status_message: redact_string(span.status_message),
+          trace_state: span.trace_state,
+          flags: span.flags,
+          kind: span.kind,
+          events: redacted_events,
+          links: span.links,
+          schema_url: span.schema_url,
+          dropped_attributes_count: span.dropped_attributes_count,
+          dropped_events_count: span.dropped_events_count,
+          dropped_links_count: span.dropped_links_count,
+          resource_attributes_json: redact_attributes_json(span.resource_attributes_json),
+          scope_name: span.scope_name,
+          scope_version: span.scope_version,
+          scope_attributes_json: redact_attributes_json(span.scope_attributes_json),
+          tenant_id: span.tenant_id,
+        )
+      end
+
+      def redact_log(log : OtelLogRecord) : OtelLogRecord
+        new_body = redact_string(log.body)
+        new_body_json = log.body_type == "string" ? new_body.to_json : redact_attributes_json(log.body_json)
+        OtelLogRecord.new(
+          time_unix_nano: log.time_unix_nano,
+          severity_number: log.severity_number,
+          severity_text: log.severity_text,
+          service_name: log.service_name,
+          body: new_body,
+          trace_id: log.trace_id,
+          span_id: log.span_id,
+          attributes_json: redact_attributes_json(log.attributes_json),
+          observed_time_unix_nano: log.observed_time_unix_nano,
+          body_type: log.body_type,
+          body_json: new_body_json,
+          event_name: log.event_name,
+          trace_flags: log.trace_flags,
+          dropped_attributes_count: log.dropped_attributes_count,
+          schema_url: log.schema_url,
+          resource_attributes_json: redact_attributes_json(log.resource_attributes_json),
+          scope_name: log.scope_name,
+          scope_version: log.scope_version,
+          tenant_id: log.tenant_id,
+        )
+      end
+
+      def redact_metric(pt : OtelMetricPoint) : OtelMetricPoint
+        OtelMetricPoint.new(
+          time_unix_nano: pt.time_unix_nano,
+          service_name: pt.service_name,
+          name: pt.name,
+          metric_type: pt.metric_type,
+          value: pt.value,
+          unit: pt.unit,
+          attributes_json: redact_attributes_json(pt.attributes_json),
+          start_time_unix_nano: pt.start_time_unix_nano,
+          aggregation_temporality: pt.aggregation_temporality,
+          is_monotonic: pt.is_monotonic?,
+          flags: pt.flags,
+          description: pt.description,
+          metadata_json: redact_attributes_json(pt.metadata_json),
+          count: pt.count,
+          sum: pt.sum,
+          min: pt.min,
+          max: pt.max,
+          bucket_counts: pt.bucket_counts,
+          explicit_bounds: pt.explicit_bounds,
+          scale: pt.scale,
+          zero_count: pt.zero_count,
+          zero_threshold: pt.zero_threshold,
+          positive_offset: pt.positive_offset,
+          positive_bucket_counts: pt.positive_bucket_counts,
+          negative_offset: pt.negative_offset,
+          negative_bucket_counts: pt.negative_bucket_counts,
+          quantile_values: pt.quantile_values,
+          exemplars: pt.exemplars,
+          resource_attributes_json: redact_attributes_json(pt.resource_attributes_json),
+          scope_name: pt.scope_name,
+          scope_version: pt.scope_version,
+          schema_url: pt.schema_url,
+          tenant_id: pt.tenant_id,
+        )
+      end
+
+      def redact_profile(sample : OtelProfileSample) : OtelProfileSample
+        OtelProfileSample.new(
+          time_unix_nano: sample.time_unix_nano,
+          duration_nano: sample.duration_nano,
+          service_name: sample.service_name,
+          profile_id: sample.profile_id,
+          sample_type: sample.sample_type,
+          sample_types_json: sample.sample_types_json,
+          values: sample.values,
+          timestamps_unix_nano: sample.timestamps_unix_nano,
+          period_type: sample.period_type,
+          period: sample.period,
+          stack_trace: sample.stack_trace,
+          frames_json: sample.frames_json,
+          trace_id: sample.trace_id,
+          span_id: sample.span_id,
+          attributes_json: redact_attributes_json(sample.attributes_json),
+          resource_attributes_json: redact_attributes_json(sample.resource_attributes_json),
+          tenant_id: sample.tenant_id,
+        )
+      end
+
+      private def key_sensitive?(key : String) : Bool
+        low = key.downcase
+        return true if @config.redacted_keys.includes?(low)
+        # Also match suffix segment after '.' (e.g., "http.request.header.authorization", "db.password")
+        if idx = low.rindex('.')
+          return true if @config.redacted_keys.includes?(low[(idx + 1)..])
+        end
+        false
+      end
+
+      private def redact_json_any(val : JSON::Any) : JSON::Any
+        case raw = val.raw
+        when String
+          JSON::Any.new(redact_string(raw))
+        when Array(JSON::Any)
+          JSON::Any.new(raw.map { |e| redact_json_any(e) })
+        when Hash(String, JSON::Any)
+          result = {} of String => JSON::Any
+          raw.each do |k, v|
+            if key_sensitive?(k)
+              result[k] = JSON::Any.new(@config.replacement)
+            else
+              result[k] = redact_json_any(v)
+            end
+          end
+          JSON::Any.new(result)
+        else
+          val
+        end
+      end
+    end
+
+    # Configuration for `TailSampler` trace-level sampling policies.
+    struct TailSamplerConfig
+      getter? keep_errors : Bool
+      getter latency_threshold_ns : Int64
+      getter sample_rate : Float64
+      getter decision_wait : Time::Span
+      getter max_traces : Int32
+
+      def initialize(
+        @keep_errors : Bool = true,
+        @latency_threshold_ns : Int64 = 0_i64,
+        @sample_rate : Float64 = 1.0,
+        @decision_wait : Time::Span = 5.seconds,
+        @max_traces : Int32 = 10_000,
+      )
+        raise ArgumentError.new("sample_rate must be in 0.0..1.0") if @sample_rate < 0.0 || @sample_rate > 1.0
+        raise ArgumentError.new("max_traces must be >= 1") if @max_traces < 1
+      end
+    end
+
+    # Stateful tail-based trace sampler assembling spans by `trace_id` with:
+    # - 100% retention of traces containing any error span (`status_code == 2`)
+    # - 100% retention of traces exceeding `latency_threshold_ns`
+    # - Deterministic probabilistic sampling (`sample_rate`) for healthy traces
+    # - Bounded memory (`max_traces`) with oldest-trace eviction and TTL (`decision_wait`)
+    class TailSampler
+      private class TraceBuffer
+        getter trace_id : String
+        getter first_seen : Time
+        getter spans : Array(OtelSpan)
+        property has_error : Bool = false
+        property min_start_ns : Int64 = Int64::MAX
+        property max_end_ns : Int64 = 0_i64
+        property max_span_duration_ns : Int64 = 0_i64
+
+        def initialize(@trace_id : String, @first_seen : Time)
+          @spans = [] of OtelSpan
+        end
+
+        def add(span : OtelSpan) : Nil
+          @spans << span
+          @has_error = true if span.status_code == 2
+          @min_start_ns = span.start_time_unix_nano if span.start_time_unix_nano > 0 && span.start_time_unix_nano < @min_start_ns
+          @max_end_ns = span.end_time_unix_nano if span.end_time_unix_nano > @max_end_ns
+          @max_span_duration_ns = span.duration_ns if span.duration_ns > @max_span_duration_ns
+        end
+
+        def effective_duration_ns : Int64
+          trace_dur = (@max_end_ns > @min_start_ns && @min_start_ns < Int64::MAX) ? (@max_end_ns - @min_start_ns) : 0_i64
+          Math.max(trace_dur, @max_span_duration_ns)
+        end
+      end
+
+      getter config : TailSamplerConfig
+
+      @mutex = Mutex.new
+      @buffers = {} of String => TraceBuffer
+      @kept_traces = Atomic(Int64).new(0_i64)
+      @dropped_traces = Atomic(Int64).new(0_i64)
+
+      def initialize(@config : TailSamplerConfig = TailSamplerConfig.new)
+      end
+
+      def kept_traces : Int64
+        @kept_traces.get
+      end
+
+      def dropped_traces : Int64
+        @dropped_traces.get
+      end
+
+      def buffered_trace_count : Int32
+        @mutex.synchronize { @buffers.size }
+      end
+
+      # Adds spans to trace assembly buffers. Returns any spans immediately
+      # decided due to `max_traces` capacity eviction or expired `decision_wait`.
+      def add_spans(spans : Array(OtelSpan), now : Time = Time.utc) : Array(OtelSpan)
+        emitted = [] of OtelSpan
+        @mutex.synchronize do
+          spans.each do |sp|
+            tid = sp.trace_id.empty? ? "anon:#{sp.span_id}" : sp.trace_id
+            buf = @buffers[tid]?
+            unless buf
+              # Evict oldest trace if buffer is full
+              while @buffers.size >= @config.max_traces
+                oldest_key = @buffers.first_key?
+                break unless oldest_key
+                evicted = @buffers.delete(oldest_key).not_nil!
+                decide_and_collect(evicted, emitted)
+              end
+              buf = TraceBuffer.new(tid, now)
+              @buffers[tid] = buf
+            end
+            buf.add(sp)
+          end
+
+          flush_expired_unlocked(now, emitted)
+        end
+        emitted
+      end
+
+      # Decides and emits all buffered traces whose `decision_wait` TTL has elapsed.
+      def flush_expired(now : Time = Time.utc) : Array(OtelSpan)
+        emitted = [] of OtelSpan
+        @mutex.synchronize do
+          flush_expired_unlocked(now, emitted)
+        end
+        emitted
+      end
+
+      # Forces a sampling decision on every currently buffered trace.
+      def flush_all : Array(OtelSpan)
+        emitted = [] of OtelSpan
+        @mutex.synchronize do
+          @buffers.each_value { |buf| decide_and_collect(buf, emitted) }
+          @buffers.clear
+        end
+        emitted
+      end
+
+      private def flush_expired_unlocked(now : Time, emitted : Array(OtelSpan)) : Nil
+        expired_keys = [] of String
+        @buffers.each do |tid, buf|
+          if (now - buf.first_seen) >= @config.decision_wait
+            expired_keys << tid
+          end
+        end
+        expired_keys.each do |tid|
+          if buf = @buffers.delete(tid)
+            decide_and_collect(buf, emitted)
+          end
+        end
+      end
+
+      private def decide_and_collect(buf : TraceBuffer, emitted : Array(OtelSpan)) : Nil
+        if keep_trace?(buf)
+          @kept_traces.add(1_i64)
+          emitted.concat(buf.spans)
+        else
+          @dropped_traces.add(1_i64)
+        end
+      end
+
+      private def keep_trace?(buf : TraceBuffer) : Bool
+        return true if @config.keep_errors? && buf.has_error
+        return true if @config.latency_threshold_ns > 0_i64 && buf.effective_duration_ns >= @config.latency_threshold_ns
+        return true if @config.sample_rate >= 1.0
+        return false if @config.sample_rate <= 0.0
+
+        # Deterministic hash of trace_id in [0.0, 1.0)
+        digest = Digest::SHA256.digest(buf.trace_id)
+        val = IO::ByteFormat::BigEndian.decode(UInt64, digest[0, 8])
+        ratio = val.to_f64 / UInt64::MAX.to_f64
+        ratio < @config.sample_rate
+      end
+    end
+
+    # Result of passing a signal batch through `Pipeline`.
+    struct PipelineResult
+      getter accepted : Int64
+      getter rejected : Int64
+      getter error_message : String
+
+      def initialize(@accepted : Int64 = 0_i64, @rejected : Int64 = 0_i64, @error_message : String = "")
+      end
+
+      def partial_success : ExportPartialSuccess?
+        return nil if @rejected <= 0_i64 && @error_message.empty?
+        ExportPartialSuccess.new(@rejected, @error_message)
+      end
+    end
+
+    # Composable pre-storage telemetry ingest pipeline supporting PII redaction,
+    # tail-based trace sampling, active series cardinality tracking (`SeriesStore`),
+    # and forwarding into an `OtelIngestHub`.
+    class Pipeline
+      getter hub : OtelIngestHub
+      getter redactor : PiiRedactor?
+      getter tail_sampler : TailSampler?
+      getter series_store : SeriesStore?
+
+      def initialize(
+        @hub : OtelIngestHub,
+        @redactor : PiiRedactor? = nil,
+        @tail_sampler : TailSampler? = nil,
+        @series_store : SeriesStore? = nil,
+      )
+      end
+
+      def process_logs(records : Array(OtelLogRecord)) : PipelineResult
+        return PipelineResult.new if records.empty?
+        processed = if r = @redactor
+                      records.map { |rec| r.redact_log(rec) }
+                    else
+                      records
+                    end
+        accepted = @hub.push_logs(processed)
+        PipelineResult.new(accepted: accepted, rejected: processed.size.to_i64 - accepted)
+      end
+
+      def process_metrics(points : Array(OtelMetricPoint)) : PipelineResult
+        return PipelineResult.new if points.empty?
+        processed = if r = @redactor
+                      points.map { |pt| r.redact_metric(pt) }
+                    else
+                      points
+                    end
+
+        accepted_points = [] of OtelMetricPoint
+        rejected = 0_i64
+        err_msg = ""
+
+        if store = @series_store
+          processed.each do |pt|
+            if store.record(pt, raise_on_cap: false)
+              accepted_points << pt
+            else
+              rejected += 1_i64
+              err_msg = "Series cardinality cap exceeded for tenant #{pt.tenant_id}" if err_msg.empty?
+            end
+          end
+        else
+          accepted_points = processed
+        end
+
+        pushed = accepted_points.empty? ? 0_i64 : @hub.push_metrics(accepted_points)
+        PipelineResult.new(accepted: pushed, rejected: rejected, error_message: err_msg)
+      end
+
+      def process_traces(spans : Array(OtelSpan), now : Time = Time.utc) : PipelineResult
+        return PipelineResult.new if spans.empty?
+        processed = if r = @redactor
+                      spans.map { |sp| r.redact_span(sp) }
+                    else
+                      spans
+                    end
+
+        if sampler = @tail_sampler
+          decided = sampler.add_spans(processed, now)
+          @hub.push_traces(decided) unless decided.empty?
+          PipelineResult.new(accepted: processed.size.to_i64)
+        else
+          pushed = @hub.push_traces(processed)
+          PipelineResult.new(accepted: pushed, rejected: processed.size.to_i64 - pushed)
+        end
+      end
+
+      def flush_traces(now : Time = Time.utc, all : Bool = false) : Int64
+        sampler = @tail_sampler
+        return 0_i64 unless sampler
+        decided = all ? sampler.flush_all : sampler.flush_expired(now)
+        decided.empty? ? 0_i64 : @hub.push_traces(decided)
+      end
+
+      def process_profiles(samples : Array(OtelProfileSample)) : PipelineResult
+        return PipelineResult.new if samples.empty?
+        processed = if r = @redactor
+                      samples.map { |s| r.redact_profile(s) }
+                    else
+                      samples
+                    end
+        pushed = @hub.push_profiles(processed)
+        PipelineResult.new(accepted: pushed, rejected: processed.size.to_i64 - pushed)
+      end
+    end
+  end
+end

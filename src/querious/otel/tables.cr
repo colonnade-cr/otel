@@ -1,5 +1,7 @@
 require "querious-engine"
 require "./otlp_proto"
+require "./profiles"
+require "./series_store"
 
 module Querious
   module Otel
@@ -38,6 +40,22 @@ module Querious
       Columnar::Field.new("name", Columnar::DataType.utf8_view, nullable: false),
       Columnar::Field.new("status_code", Columnar::DataType.int32, nullable: false),
       Columnar::Field.new("attributes_json", Columnar::DataType.utf8_view, nullable: false),
+    ])
+
+    # Standard Querious columnar schema for OpenTelemetry / pprof profiles (`otel_profiles`).
+    PROFILES_SCHEMA = Columnar::Schema.new([
+      Columnar::Field.new("time_unix_nano", Columnar::DataType.int64, nullable: false),
+      Columnar::Field.new("duration_nano", Columnar::DataType.int64, nullable: false),
+      Columnar::Field.new("service_name", Columnar::DataType.utf8_view, nullable: false),
+      Columnar::Field.new("profile_id", Columnar::DataType.utf8_view, nullable: false),
+      Columnar::Field.new("sample_type", Columnar::DataType.utf8_view, nullable: false),
+      Columnar::Field.new("value", Columnar::DataType.int64, nullable: false),
+      Columnar::Field.new("values_json", Columnar::DataType.utf8_view, nullable: false),
+      Columnar::Field.new("stack_trace", Columnar::DataType.utf8_view, nullable: false),
+      Columnar::Field.new("trace_id", Columnar::DataType.utf8_view, nullable: false),
+      Columnar::Field.new("span_id", Columnar::DataType.utf8_view, nullable: false),
+      Columnar::Field.new("attributes_json", Columnar::DataType.utf8_view, nullable: false),
+      Columnar::Field.new("tenant_id", Columnar::DataType.utf8_view, nullable: false),
     ])
 
     # Encodes canonical OpenTelemetry records into off-GC Querious `RecordBatch`es
@@ -108,12 +126,36 @@ module Querious
           raise ex
         end
       end
+
+      def encode_profiles(
+        samples : Array(OtelProfileSample),
+        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+      ) : Columnar::RecordBatch
+        cols = Array(Columnar::ColumnArray).new(12)
+        begin
+          cols << Columnar::Int64Array.from_values(samples.map(&.time_unix_nano), pool: pool)
+          cols << Columnar::Int64Array.from_values(samples.map(&.duration_nano), pool: pool)
+          cols << Columnar::Utf8ViewArray.from_values(samples.map(&.service_name), pool: pool)
+          cols << Columnar::Utf8ViewArray.from_values(samples.map(&.profile_id), pool: pool)
+          cols << Columnar::Utf8ViewArray.from_values(samples.map(&.sample_type), pool: pool)
+          cols << Columnar::Int64Array.from_values(samples.map(&.value), pool: pool)
+          cols << Columnar::Utf8ViewArray.from_values(samples.map(&.values_json), pool: pool)
+          cols << Columnar::Utf8ViewArray.from_values(samples.map(&.stack_trace), pool: pool)
+          cols << Columnar::Utf8ViewArray.from_values(samples.map(&.trace_id), pool: pool)
+          cols << Columnar::Utf8ViewArray.from_values(samples.map(&.span_id), pool: pool)
+          cols << Columnar::Utf8ViewArray.from_values(samples.map(&.attributes_json), pool: pool)
+          cols << Columnar::Utf8ViewArray.from_values(samples.map(&.tenant_id), pool: pool)
+          Columnar::RecordBatch.new(PROFILES_SCHEMA, cols)
+        rescue ex
+          cols.each(&.release)
+          raise ex
+        end
+      end
     end
 
     # Physical source plan for `OtelStreamTable` that reports `Boundedness::Unbounded`
     # while live ingestion is open and transitions to `Boundedness::Bounded` once
-    # `OtelIngestHub#finish` seals the stream (allowing blocking SQL `GROUP BY` and
-    # `ORDER BY` queries to pass `StreamingPlanValidator` directly).
+    # `OtelIngestHub#finish` seals the stream.
     class OtelChannelSourceExec < ExecutionPlan
       getter schema : Columnar::Schema
       getter channel : Channel(StreamMessage)
@@ -191,8 +233,8 @@ module Querious
       end
     end
 
-    # Manages bounded streaming channels for `otel_logs`, `otel_metrics`, and
-    # `otel_traces`, registers all three tables on any `Querious::Session`,
+    # Manages bounded streaming channels for `otel_logs`, `otel_metrics`,
+    # `otel_traces`, and `otel_profiles`, registers tables on any `Querious::Session`,
     # and guarantees deterministic off-GC `RecordBatch` release on shutdown.
     class OtelIngestHub
       getter pool : Columnar::MemoryPool
@@ -200,21 +242,26 @@ module Querious
       getter logs_channel : Channel(StreamMessage)
       getter metrics_channel : Channel(StreamMessage)
       getter traces_channel : Channel(StreamMessage)
+      getter profiles_channel : Channel(StreamMessage)
+      getter series_store : SeriesStore?
 
       @finished = Atomic(Bool).new(false)
       @closed = Atomic(Bool).new(false)
       @logs_ingested = Atomic(Int64).new(0_i64)
       @metrics_ingested = Atomic(Int64).new(0_i64)
       @traces_ingested = Atomic(Int64).new(0_i64)
+      @profiles_ingested = Atomic(Int64).new(0_i64)
 
       def initialize(
         @pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
         @channel_capacity : Int32 = 128,
+        @series_store : SeriesStore? = nil,
       )
         raise ArgumentError.new("channel_capacity must be >= 1") if @channel_capacity < 1
         @logs_channel = Channel(StreamMessage).new(@channel_capacity)
         @metrics_channel = Channel(StreamMessage).new(@channel_capacity)
         @traces_channel = Channel(StreamMessage).new(@channel_capacity)
+        @profiles_channel = Channel(StreamMessage).new(@channel_capacity)
       end
 
       def finished? : Bool
@@ -237,27 +284,35 @@ module Querious
         @traces_ingested.get
       end
 
-      # Registers `otel_logs`, `otel_metrics`, and `otel_traces` onto `session`.
+      def profiles_ingested : Int64
+        @profiles_ingested.get
+      end
+
+      # Registers `otel_logs`, `otel_metrics`, `otel_traces`, `otel_profiles`,
+      # and (when configured) `otel_series` onto `session`.
       def register_tables(
         session : Session,
         logs_table : String = "otel_logs",
         metrics_table : String = "otel_metrics",
         traces_table : String = "otel_traces",
+        profiles_table : String = "otel_profiles",
+        series_table : String = "otel_series",
       ) : Nil
         session.register_table(logs_table, OtelStreamTable.new(LOGS_SCHEMA, @logs_channel, self))
         session.register_table(metrics_table, OtelStreamTable.new(METRICS_SCHEMA, @metrics_channel, self))
         session.register_table(traces_table, OtelStreamTable.new(TRACES_SCHEMA, @traces_channel, self))
+        session.register_table(profiles_table, OtelStreamTable.new(PROFILES_SCHEMA, @profiles_channel, self))
+        if store = @series_store
+          session.register_table(series_table, store)
+        end
       end
 
-      # Encodes and pushes OTLP log records into the `otel_logs` stream.
       def push_logs(records : Array(OtelLogRecord)) : Int64
         return 0_i64 if records.empty? || @finished.get || @closed.get
         batch = OtelBatchEncoder.encode_logs(records, @pool)
         push_logs(batch)
       end
 
-      # Pushes a pre-built `RecordBatch` into the `otel_logs` stream.
-      # Takes ownership of `batch` (releases it immediately if stream is closed).
       def push_logs(batch : Columnar::RecordBatch) : Int64
         rows = batch.row_count.to_i64
         if rows == 0_i64
@@ -272,15 +327,15 @@ module Querious
         end
       end
 
-      # Encodes and pushes OTLP metric points into the `otel_metrics` stream.
       def push_metrics(points : Array(OtelMetricPoint)) : Int64
         return 0_i64 if points.empty? || @finished.get || @closed.get
+        if store = @series_store
+          points.each { |pt| store.record(pt, raise_on_cap: false) }
+        end
         batch = OtelBatchEncoder.encode_metrics(points, @pool)
         push_metrics(batch)
       end
 
-      # Pushes a pre-built `RecordBatch` into the `otel_metrics` stream.
-      # Takes ownership of `batch` (releases it immediately if stream is closed).
       def push_metrics(batch : Columnar::RecordBatch) : Int64
         rows = batch.row_count.to_i64
         if rows == 0_i64
@@ -295,15 +350,12 @@ module Querious
         end
       end
 
-      # Encodes and pushes OTLP trace spans into the `otel_traces` stream.
       def push_traces(spans : Array(OtelSpan)) : Int64
         return 0_i64 if spans.empty? || @finished.get || @closed.get
         batch = OtelBatchEncoder.encode_traces(spans, @pool)
         push_traces(batch)
       end
 
-      # Pushes a pre-built `RecordBatch` into the `otel_traces` stream.
-      # Takes ownership of `batch` (releases it immediately if stream is closed).
       def push_traces(batch : Columnar::RecordBatch) : Int64
         rows = batch.row_count.to_i64
         if rows == 0_i64
@@ -318,12 +370,30 @@ module Querious
         end
       end
 
-      # Emits an event-time `Watermark` to all three OTLP streams.
+      def push_profiles(samples : Array(OtelProfileSample)) : Int64
+        return 0_i64 if samples.empty? || @finished.get || @closed.get
+        batch = OtelBatchEncoder.encode_profiles(samples, @pool)
+        push_profiles(batch)
+      end
+
+      def push_profiles(batch : Columnar::RecordBatch) : Int64
+        rows = batch.row_count.to_i64
+        if rows == 0_i64
+          batch.release
+          return 0_i64
+        end
+        if send_batch(@profiles_channel, batch)
+          @profiles_ingested.add(rows)
+          rows
+        else
+          0_i64
+        end
+      end
+
       def push_watermark(timestamp_ns : Int64) : Nil
         push_watermark(Watermark.new(timestamp_ns))
       end
 
-      # Emits an event-time `Watermark` to all three OTLP streams.
       def push_watermark(watermark : Watermark) : Nil
         return if @finished.get || @closed.get
         each_channel do |ch|
@@ -334,9 +404,6 @@ module Querious
         end
       end
 
-      # Signals `EndOfStream` on all three channels and seals them against new
-      # writes. When `drain: true`, immediately drains and releases any undrained
-      # `RecordBatch`es still buffered in the channels.
       def finish(drain : Bool = false) : Nil
         already_finished = @finished.swap(true)
         if drain
@@ -357,8 +424,6 @@ module Querious
         end
       end
 
-      # Closes all three channels and deterministically drains and releases any
-      # undrained off-GC `RecordBatch`es so no memory is leaked.
       def close : Nil
         @finished.set(true)
         return if @closed.swap(true)
@@ -377,6 +442,7 @@ module Querious
         yield @logs_channel
         yield @metrics_channel
         yield @traces_channel
+        yield @profiles_channel
       end
 
       private def send_batch(ch : Channel(StreamMessage), batch : Columnar::RecordBatch) : Bool
