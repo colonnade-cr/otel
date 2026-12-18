@@ -153,6 +153,41 @@ module Querious
         end
       end
 
+      enum LabelMatchOp : UInt8
+        Eq
+        Neq
+        Regex
+        NotRegex
+      end
+
+      struct LabelMatcher
+        getter name : String
+        getter op : LabelMatchOp
+        getter value : String
+        getter regex : ::Regex?
+
+        def initialize(@name : String, @op : LabelMatchOp, @value : String, regex : ::Regex? = nil)
+          @regex = if regex
+                     regex
+                   elsif @op.regex? || @op.not_regex?
+                     ::Regex.new("\\A(?:#{@value})\\z")
+                   else
+                     nil
+                   end
+        end
+
+        def matches?(labels : Hash(String, String)) : Bool
+          actual = labels[@name]? || ""
+          case @op
+          when .eq?        then actual == @value
+          when .neq?       then actual != @value
+          when .regex?     then (@regex || ::Regex.new("\\A(?:#{@value})\\z")).matches?(actual)
+          when .not_regex? then !(@regex || ::Regex.new("\\A(?:#{@value})\\z")).matches?(actual)
+          else                  false
+          end
+        end
+      end
+
       SCHEMA = Columnar::Schema.new([
         Columnar::Field.new("series_id", Columnar::DataType.int64, nullable: false),
         Columnar::Field.new("tenant_id", Columnar::DataType.utf8_view, nullable: false),
@@ -336,6 +371,28 @@ module Querious
             out = [] of SeriesEntry
             @tenants.each_value do |bucket|
               out.concat(match_bucket_unlocked(bucket, eq_matchers))
+            end
+            out
+          end
+        end
+      end
+
+      # Evaluates full PromQL label matchers (`=`, `!=`, `=~`, `!~`) directly
+      # against each tenant's inverted postings and distinct `label_values`
+      # dictionary, eliminating O(total_series) scans for selective regexes.
+      def match_label_matchers(
+        matchers : Array(LabelMatcher),
+        tenant_id : String? = nil,
+      ) : Array(SeriesEntry)
+        @mutex.synchronize do
+          if tid = tenant_id
+            bucket = @tenants[tid]?
+            return [] of SeriesEntry unless bucket
+            match_bucket_full_unlocked(bucket, matchers)
+          else
+            out = [] of SeriesEntry
+            @tenants.each_value do |bucket|
+              out.concat(match_bucket_full_unlocked(bucket, matchers))
             end
             out
           end
@@ -554,6 +611,170 @@ module Querious
           end
         end
         out
+      end
+
+      private def match_bucket_full_unlocked(
+        bucket : TenantBucket,
+        matchers : Array(LabelMatcher),
+      ) : Array(SeriesEntry)
+        return bucket.entries.values if matchers.empty?
+
+        # 1. Resolve positive posting sets for `=` (non-empty) and selective `=~`
+        #    (where regex does not match empty string) by scanning distinct label values!
+        positive_sets = [] of Set(UInt64)
+        # Union groups from regex matchers: each element is {total_estimated_size, array_of_posting_sets}
+        regex_unions = [] of {Int32, Array(Set(UInt64))}
+        residual = [] of LabelMatcher
+
+        matchers.each do |m|
+          case m.op
+          when .eq?
+            if m.value.empty?
+              residual << m
+            else
+              s = bucket.inverted[{m.name, m.value}]?
+              return [] of SeriesEntry unless s
+              positive_sets << s
+            end
+          when .regex?
+            re = m.regex || ::Regex.new("\\A(?:#{m.value})\\z")
+            if re.matches?("")
+              # Missing labels also match -> evaluate as residual filter (or skip if matches everything)
+              residual << m unless m.value == ".*" || m.value == ".+"
+            else
+              val_counts = bucket.label_values[m.name]?
+              return [] of SeriesEntry unless val_counts
+              matched_sets = [] of Set(UInt64)
+              est_size = 0
+              val_counts.each_key do |val|
+                if re.matches?(val)
+                  if ps = bucket.inverted[{m.name, val}]?
+                    matched_sets << ps
+                    est_size += ps.size
+                  end
+                end
+              end
+              return [] of SeriesEntry if matched_sets.empty?
+              if matched_sets.size == 1
+                positive_sets << matched_sets[0]
+              else
+                regex_unions << {est_size, matched_sets}
+              end
+            end
+          when .neq?
+            residual << m
+          when .not_regex?
+            re = m.regex || ::Regex.new("\\A(?:#{m.value})\\z")
+            if re.matches?("")
+              # Label must exist and NOT match regex
+              val_counts = bucket.label_values[m.name]?
+              return [] of SeriesEntry unless val_counts
+              matched_sets = [] of Set(UInt64)
+              est_size = 0
+              val_counts.each_key do |val|
+                unless re.matches?(val)
+                  if ps = bucket.inverted[{m.name, val}]?
+                    matched_sets << ps
+                    est_size += ps.size
+                  end
+                end
+              end
+              return [] of SeriesEntry if matched_sets.empty?
+              if matched_sets.size == 1
+                positive_sets << matched_sets[0]
+              else
+                regex_unions << {est_size, matched_sets}
+              end
+            else
+              residual << m
+            end
+          end
+        end
+
+        # 2. Pick the smallest candidate source (either smallest exact posting set or smallest regex union)
+        positive_sets.sort_by!(&.size)
+        regex_unions.sort_by!(&.[0])
+
+        smallest_pos = positive_sets.first?.try(&.size) || Int32::MAX
+        smallest_reg = regex_unions.first?.try(&.[0]) || Int32::MAX
+
+        results = [] of SeriesEntry
+        if smallest_pos == Int32::MAX && smallest_reg == Int32::MAX
+          # No positive index constraints (e.g. only `!=` matchers) -> scan bucket directly under lock
+          bucket.entries.each_value do |entry|
+            if residual_matches?(entry.cached_labels, residual)
+              results << entry
+            end
+          end
+          return results
+        end
+
+        if smallest_reg < smallest_pos
+          # Drive iteration from the smallest regex union. Because each series has
+          # at most one value per label name, posting sets for distinct values of
+          # the same label are pairwise disjoint — zero dedup set needed!
+          driver_sets = regex_unions[0][1]
+          other_unions = regex_unions.size > 1 ? regex_unions[1..] : nil
+
+          driver_sets.each do |ps|
+            ps.each do |sid|
+              next unless in_all_sets?(sid, positive_sets, 0)
+              next if other_unions && !in_all_unions?(sid, other_unions)
+              if entry = bucket.entries[sid]?
+                if residual.empty? || residual_matches?(entry.cached_labels, residual)
+                  results << entry
+                end
+              end
+            end
+          end
+        else
+          # Drive iteration from the smallest exact posting set
+          driver = positive_sets[0]
+          driver.each do |sid|
+            next unless in_all_sets?(sid, positive_sets, 1)
+            next if !regex_unions.empty? && !in_all_unions?(sid, regex_unions)
+            if entry = bucket.entries[sid]?
+              if residual.empty? || residual_matches?(entry.cached_labels, residual)
+                results << entry
+              end
+            end
+          end
+        end
+
+        results
+      end
+
+      @[AlwaysInline]
+      private def in_all_sets?(sid : UInt64, sets : Array(Set(UInt64)), start_idx : Int32) : Bool
+        i = start_idx
+        while i < sets.size
+          return false unless sets[i].includes?(sid)
+          i += 1
+        end
+        true
+      end
+
+      @[AlwaysInline]
+      private def in_all_unions?(sid : UInt64, unions : Array({Int32, Array(Set(UInt64))})) : Bool
+        unions.each do |(_, group)|
+          found = false
+          group.each do |ps|
+            if ps.includes?(sid)
+              found = true
+              break
+            end
+          end
+          return false unless found
+        end
+        true
+      end
+
+      @[AlwaysInline]
+      private def residual_matches?(labels : Hash(String, String), residual : Array(LabelMatcher)) : Bool
+        residual.each do |m|
+          return false unless m.matches?(labels)
+        end
+        true
       end
 
       private def intersect_string_filters(filters : Array(LogicalExpr), col_name : String) : Set(String)?

@@ -1442,14 +1442,12 @@ module Querious
             matched_ids = Set(UInt64).new
             results = [] of Hash(String, String)
             parsed_matchers.each do |sel|
-              eq_pairs = extract_eq_matchers(sel)
-              candidates = store.match_entries(eq_pairs, tenant_id)
+              store_matchers = build_store_matchers(sel)
+              candidates = store.match_label_matchers(store_matchers, tenant_id)
               candidates.each do |entry|
                 next if matched_ids.includes?(entry.series_id)
-                if matches_selector?(entry.cached_labels, sel)
-                  matched_ids.add(entry.series_id)
-                  results << entry.labels
-                end
+                matched_ids.add(entry.series_id)
+                results << entry.labels
               end
             end
             return results
@@ -2648,6 +2646,24 @@ module Querious
           ""
         end
 
+        private def build_store_matchers(selector : VectorSelector) : Array(SeriesStore::LabelMatcher)
+          list = Array(SeriesStore::LabelMatcher).new(selector.matchers.size + (selector.metric_name.empty? ? 0 : 1))
+          unless selector.metric_name.empty?
+            list << SeriesStore::LabelMatcher.new("__name__", SeriesStore::LabelMatchOp::Eq, selector.metric_name)
+          end
+          selector.matchers.each do |m|
+            op = case m.op
+                 when .eq?        then SeriesStore::LabelMatchOp::Eq
+                 when .neq?       then SeriesStore::LabelMatchOp::Neq
+                 when .regex?     then SeriesStore::LabelMatchOp::Regex
+                 when .not_regex? then SeriesStore::LabelMatchOp::NotRegex
+                 else                  SeriesStore::LabelMatchOp::Eq
+                 end
+            list << SeriesStore::LabelMatcher.new(m.name, op, m.value, m.regex)
+          end
+          list
+        end
+
         private def extract_eq_matchers(selector : VectorSelector) : Array({String, String})
           pairs = [] of {String, String}
           unless selector.metric_name.empty?
@@ -2782,9 +2798,8 @@ module Querious
           store = @series_store
           allowed_sids : Set(UInt64)? = nil
           if has_sid && store
-            eq_pairs = extract_eq_matchers(selector)
-            candidates = store.match_entries(eq_pairs, tenant_id)
-            matched_entries = candidates.select { |e| matches_selector?(e.cached_labels, selector) }
+            store_matchers = build_store_matchers(selector)
+            matched_entries = store.match_label_matchers(store_matchers, tenant_id)
             if matched_entries.empty? && store.series_count(tenant_id) > 0
               return {} of Hash(String, String) => Array({Int64, Float64})
             end
