@@ -108,21 +108,228 @@ module Querious
         spans : Array(OtelSpan),
         pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
       ) : Columnar::RecordBatch
-        cols = Array(Columnar::ColumnArray).new(10)
+        n = spans.size
+        start_buf : Columnar::AlignedBuffer? = nil
+        end_buf : Columnar::AlignedBuffer? = nil
+        dur_buf : Columnar::AlignedBuffer? = nil
+        status_buf : Columnar::AlignedBuffer? = nil
+        svc_views : Columnar::AlignedBuffer? = nil
+        svc_data : Columnar::BufferBuilder? = nil
+        tid_views : Columnar::AlignedBuffer? = nil
+        tid_data : Columnar::BufferBuilder? = nil
+        sid_views : Columnar::AlignedBuffer? = nil
+        sid_data : Columnar::BufferBuilder? = nil
+        psid_views : Columnar::AlignedBuffer? = nil
+        psid_data : Columnar::BufferBuilder? = nil
+        name_views : Columnar::AlignedBuffer? = nil
+        name_data : Columnar::BufferBuilder? = nil
+        attr_views : Columnar::AlignedBuffer? = nil
+        attr_data : Columnar::BufferBuilder? = nil
+
         begin
-          cols << Columnar::Int64Array.from_values(spans.map(&.start_time_unix_nano), pool: pool)
-          cols << Columnar::Int64Array.from_values(spans.map(&.end_time_unix_nano), pool: pool)
-          cols << Columnar::Int64Array.from_values(spans.map(&.duration_ns), pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(spans.map(&.service_name), pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(spans.map(&.trace_id), pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(spans.map(&.span_id), pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(spans.map(&.parent_span_id), pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(spans.map(&.name), pool: pool)
-          cols << Columnar::Int32Array.from_values(spans.map(&.status_code), pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(spans.map(&.attributes_json), pool: pool)
+          start_buf = Columnar::AlignedBuffer.allocate(n.to_i64 * sizeof(Int64), pool: pool, zero: false)
+          end_buf = Columnar::AlignedBuffer.allocate(n.to_i64 * sizeof(Int64), pool: pool, zero: false)
+          dur_buf = Columnar::AlignedBuffer.allocate(n.to_i64 * sizeof(Int64), pool: pool, zero: false)
+          status_buf = Columnar::AlignedBuffer.allocate(n.to_i64 * sizeof(Int32), pool: pool, zero: false)
+
+          view_bytes = n.to_i64 * sizeof(Columnar::StringView)
+          svc_views = Columnar::AlignedBuffer.allocate(view_bytes, pool: pool, zero: false)
+          tid_views = Columnar::AlignedBuffer.allocate(view_bytes, pool: pool, zero: false)
+          sid_views = Columnar::AlignedBuffer.allocate(view_bytes, pool: pool, zero: false)
+          psid_views = Columnar::AlignedBuffer.allocate(view_bytes, pool: pool, zero: false)
+          name_views = Columnar::AlignedBuffer.allocate(view_bytes, pool: pool, zero: false)
+          attr_views = Columnar::AlignedBuffer.allocate(view_bytes, pool: pool, zero: false)
+
+          start_ptr = start_buf.as_ptr(Int64)
+          end_ptr = end_buf.as_ptr(Int64)
+          dur_ptr = dur_buf.as_ptr(Int64)
+          status_ptr = status_buf.as_ptr(Int32)
+
+          svc_vptr = svc_views.as_ptr(Columnar::StringView)
+          tid_vptr = tid_views.as_ptr(Columnar::StringView)
+          sid_vptr = sid_views.as_ptr(Columnar::StringView)
+          psid_vptr = psid_views.as_ptr(Columnar::StringView)
+          name_vptr = name_views.as_ptr(Columnar::StringView)
+          attr_vptr = attr_views.as_ptr(Columnar::StringView)
+
+          # Track last String object identity for consecutive duplicate dedup in Utf8View data buffers
+          prev_svc : String? = nil
+          prev_svc_view = Columnar::StringView.new
+          prev_tid : String? = nil
+          prev_tid_view = Columnar::StringView.new
+          prev_name : String? = nil
+          prev_name_view = Columnar::StringView.new
+          prev_attr : String? = nil
+          prev_attr_view = Columnar::StringView.new
+
+          spans_ptr = spans.to_unsafe
+          n.times do |i|
+            sp = spans_ptr[i]
+            start_ptr[i] = sp.start_time_unix_nano
+            end_ptr[i] = sp.end_time_unix_nano
+            dur_ptr[i] = sp.duration_ns
+            status_ptr[i] = sp.status_code
+
+            # service_name (heavily repeated across consecutive spans!)
+            s = sp.service_name
+            if prev_svc.same?(s)
+              svc_vptr[i] = prev_svc_view
+            else
+              slen = s.bytesize
+              v = if slen <= Columnar::StringView::INLINE_MAX_LEN
+                    Columnar::StringView.make_inline(s.to_unsafe, slen)
+                  else
+                    db = svc_data ||= Columnar::BufferBuilder.new(Math.max(256, n * 4), pool: pool)
+                    off = db.byte_length.to_i32
+                    db.append_bytes(s.to_unsafe, slen)
+                    Columnar::StringView.make_outline(s.to_unsafe, slen, 0, off)
+                  end
+              svc_vptr[i] = v
+              prev_svc = s
+              prev_svc_view = v
+            end
+
+            # trace_id
+            t = sp.trace_id
+            if prev_tid.same?(t)
+              tid_vptr[i] = prev_tid_view
+            else
+              tlen = t.bytesize
+              v = if tlen <= Columnar::StringView::INLINE_MAX_LEN
+                    Columnar::StringView.make_inline(t.to_unsafe, tlen)
+                  else
+                    db = tid_data ||= Columnar::BufferBuilder.new(Math.max(256, n * 32), pool: pool)
+                    off = db.byte_length.to_i32
+                    db.append_bytes(t.to_unsafe, tlen)
+                    Columnar::StringView.make_outline(t.to_unsafe, tlen, 0, off)
+                  end
+              tid_vptr[i] = v
+              prev_tid = t
+              prev_tid_view = v
+            end
+
+            # span_id
+            sid = sp.span_id
+            sidlen = sid.bytesize
+            if sidlen <= Columnar::StringView::INLINE_MAX_LEN
+              sid_vptr[i] = Columnar::StringView.make_inline(sid.to_unsafe, sidlen)
+            else
+              db = sid_data ||= Columnar::BufferBuilder.new(Math.max(256, n * 16), pool: pool)
+              off = db.byte_length.to_i32
+              db.append_bytes(sid.to_unsafe, sidlen)
+              sid_vptr[i] = Columnar::StringView.make_outline(sid.to_unsafe, sidlen, 0, off)
+            end
+
+            # parent_span_id
+            psid = sp.parent_span_id
+            psidlen = psid.bytesize
+            if psidlen <= Columnar::StringView::INLINE_MAX_LEN
+              psid_vptr[i] = Columnar::StringView.make_inline(psid.to_unsafe, psidlen)
+            else
+              db = psid_data ||= Columnar::BufferBuilder.new(Math.max(256, n * 16), pool: pool)
+              off = db.byte_length.to_i32
+              db.append_bytes(psid.to_unsafe, psidlen)
+              psid_vptr[i] = Columnar::StringView.make_outline(psid.to_unsafe, psidlen, 0, off)
+            end
+
+            # name
+            nm = sp.name
+            if prev_name.same?(nm)
+              name_vptr[i] = prev_name_view
+            else
+              nmlen = nm.bytesize
+              v = if nmlen <= Columnar::StringView::INLINE_MAX_LEN
+                    Columnar::StringView.make_inline(nm.to_unsafe, nmlen)
+                  else
+                    db = name_data ||= Columnar::BufferBuilder.new(Math.max(256, n * 24), pool: pool)
+                    off = db.byte_length.to_i32
+                    db.append_bytes(nm.to_unsafe, nmlen)
+                    Columnar::StringView.make_outline(nm.to_unsafe, nmlen, 0, off)
+                  end
+              name_vptr[i] = v
+              prev_name = nm
+              prev_name_view = v
+            end
+
+            # attributes_json
+            aj = sp.attributes_json
+            if prev_attr.same?(aj)
+              attr_vptr[i] = prev_attr_view
+            else
+              ajlen = aj.bytesize
+              v = if ajlen <= Columnar::StringView::INLINE_MAX_LEN
+                    Columnar::StringView.make_inline(aj.to_unsafe, ajlen)
+                  else
+                    db = attr_data ||= Columnar::BufferBuilder.new(Math.max(256, n * 64), pool: pool)
+                    off = db.byte_length.to_i32
+                    db.append_bytes(aj.to_unsafe, ajlen)
+                    Columnar::StringView.make_outline(aj.to_unsafe, ajlen, 0, off)
+                  end
+              attr_vptr[i] = v
+              prev_attr = aj
+              prev_attr_view = v
+            end
+          end
+
+          cols = Array(Columnar::ColumnArray).new(10)
+          cols << Columnar::Int64Array.new(start_buf, n, nil)
+          start_buf = nil
+          cols << Columnar::Int64Array.new(end_buf, n, nil)
+          end_buf = nil
+          cols << Columnar::Int64Array.new(dur_buf, n, nil)
+          dur_buf = nil
+
+          svc_bufs = svc_data ? [svc_data.finish] : [] of Columnar::AlignedBuffer
+          svc_data = nil
+          cols << Columnar::Utf8ViewArray.new(svc_views, svc_bufs, n, nil)
+          svc_views = nil
+
+          tid_bufs = tid_data ? [tid_data.finish] : [] of Columnar::AlignedBuffer
+          tid_data = nil
+          cols << Columnar::Utf8ViewArray.new(tid_views, tid_bufs, n, nil)
+          tid_views = nil
+
+          sid_bufs = sid_data ? [sid_data.finish] : [] of Columnar::AlignedBuffer
+          sid_data = nil
+          cols << Columnar::Utf8ViewArray.new(sid_views, sid_bufs, n, nil)
+          sid_views = nil
+
+          psid_bufs = psid_data ? [psid_data.finish] : [] of Columnar::AlignedBuffer
+          psid_data = nil
+          cols << Columnar::Utf8ViewArray.new(psid_views, psid_bufs, n, nil)
+          psid_views = nil
+
+          name_bufs = name_data ? [name_data.finish] : [] of Columnar::AlignedBuffer
+          name_data = nil
+          cols << Columnar::Utf8ViewArray.new(name_views, name_bufs, n, nil)
+          name_views = nil
+
+          cols << Columnar::Int32Array.new(status_buf, n, nil)
+          status_buf = nil
+
+          attr_bufs = attr_data ? [attr_data.finish] : [] of Columnar::AlignedBuffer
+          attr_data = nil
+          cols << Columnar::Utf8ViewArray.new(attr_views, attr_bufs, n, nil)
+          attr_views = nil
+
           Columnar::RecordBatch.new(TRACES_SCHEMA, cols)
         rescue ex
-          cols.each(&.release)
+          start_buf.try(&.release)
+          end_buf.try(&.release)
+          dur_buf.try(&.release)
+          status_buf.try(&.release)
+          svc_views.try(&.release)
+          svc_data.try(&.release)
+          tid_views.try(&.release)
+          tid_data.try(&.release)
+          sid_views.try(&.release)
+          sid_data.try(&.release)
+          psid_views.try(&.release)
+          psid_data.try(&.release)
+          name_views.try(&.release)
+          name_data.try(&.release)
+          attr_views.try(&.release)
+          attr_data.try(&.release)
           raise ex
         end
       end

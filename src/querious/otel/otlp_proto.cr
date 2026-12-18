@@ -949,16 +949,251 @@ module Querious
         w.to_slice
       end
 
-      def decode_traces(bytes : Bytes, tenant_id : String = "default") : Array(OtelSpan)
-        spans = [] of OtelSpan
-        return spans if bytes.empty?
+      EMPTY_EVENTS = [] of OtelSpanEvent
+      EMPTY_LINKS  = [] of OtelSpanLink
 
-        r = WireReader.new(bytes)
-        r.each_field do |fn, wt|
-          if fn == 1 && wt == Querious::Flight::Protobuf::WIRE_LEN
-            decode_resource_spans(r.read_bytes, spans, tenant_id)
+      HEX_DIGITS_LUT = begin
+        lut = StaticArray(UInt16, 256).new(0_u16)
+        chars = "0123456789abcdef".to_slice
+        256.times do |i|
+          lo = chars[i >> 4].to_u16
+          hi = chars[i & 0x0F].to_u16
+          lut[i] = lo | (hi << 8)
+        end
+        lut
+      end
+
+      # Zero-allocation stack cursor over a raw protobuf byte slice.
+      private struct ProtoCursor
+        getter ptr : Pointer(UInt8)
+        getter len : Int32
+        property pos : Int32
+
+        def initialize(bytes : Bytes)
+          @ptr = bytes.to_unsafe
+          @len = bytes.size
+          @pos = 0
+        end
+
+        def initialize(@ptr : Pointer(UInt8), @len : Int32)
+          @pos = 0
+        end
+
+        @[AlwaysInline]
+        def remaining? : Bool
+          @pos < @len
+        end
+
+        @[AlwaysInline]
+        def read_varint : UInt64
+          raise Querious::Error.new("Unexpected EOF in Protobuf varint") if @pos >= @len
+          b0 = @ptr[@pos]
+          @pos += 1
+          return b0.to_u64 if (b0 & 0x80_u8) == 0_u8
+
+          res = (b0 & 0x7F_u8).to_u64
+          shift = 7
+          loop do
+            raise Querious::Error.new("Unexpected EOF in Protobuf varint") if @pos >= @len
+            b = @ptr[@pos]
+            @pos += 1
+            res |= ((b & 0x7F_u8).to_u64 << shift)
+            return res if (b & 0x80_u8) == 0_u8
+            shift += 7
+            raise Querious::Error.new("Protobuf varint overflow") if shift >= 64
+          end
+        end
+
+        @[AlwaysInline]
+        def read_int32 : Int32
+          read_varint.to_i32!
+        end
+
+        @[AlwaysInline]
+        def read_uint32 : UInt32
+          read_varint.to_u32!
+        end
+
+        @[AlwaysInline]
+        def read_int64 : Int64
+          read_varint.to_i64!
+        end
+
+        @[AlwaysInline]
+        def read_bool : Bool
+          read_varint != 0_u64
+        end
+
+        @[AlwaysInline]
+        def read_fixed64 : UInt64
+          raise Querious::Error.new("Unexpected EOF in Protobuf fixed64") if @pos + 8 > @len
+          v = 0_u64
+          Intrinsics.memcpy(pointerof(v).as(Void*), (@ptr + @pos).as(Void*), 8_u64, false)
+          @pos += 8
+          v
+        end
+
+        @[AlwaysInline]
+        def read_double : Float64
+          read_fixed64.unsafe_as(Float64)
+        end
+
+        @[AlwaysInline]
+        def read_fixed32 : UInt32
+          raise Querious::Error.new("Unexpected EOF in Protobuf fixed32") if @pos + 4 > @len
+          v = 0_u32
+          Intrinsics.memcpy(pointerof(v).as(Void*), (@ptr + @pos).as(Void*), 4_u64, false)
+          @pos += 4
+          v
+        end
+
+        @[AlwaysInline]
+        def read_slice : Bytes
+          n = read_varint.to_i32
+          raise Querious::Error.new("Unexpected EOF in Protobuf length-delimited field") if n < 0 || @pos + n > @len
+          slice = Bytes.new(@ptr + @pos, n)
+          @pos += n
+          slice
+        end
+
+        @[AlwaysInline]
+        def read_string : String
+          slice = read_slice
+          slice.empty? ? "" : String.new(slice)
+        end
+
+        def skip(wire_type : Int32) : Nil
+          case wire_type
+          when Querious::Flight::Protobuf::WIRE_VARINT
+            read_varint
+          when Querious::Flight::Protobuf::WIRE_FIXED64
+            raise Querious::Error.new("Unexpected EOF skipping fixed64") if @pos + 8 > @len
+            @pos += 8
+          when Querious::Flight::Protobuf::WIRE_LEN
+            n = read_varint.to_i32
+            raise Querious::Error.new("Unexpected EOF skipping length-delimited") if n < 0 || @pos + n > @len
+            @pos += n
+          when Querious::Flight::Protobuf::WIRE_FIXED32
+            raise Querious::Error.new("Unexpected EOF skipping fixed32") if @pos + 4 > @len
+            @pos += 4
           else
-            r.skip(wt)
+            raise Querious::Error.new("Unsupported Protobuf wire type: #{wire_type}")
+          end
+        end
+      end
+
+      # Lightweight 64-slot direct-mapped string interner per decode_traces call.
+      private class TraceDecodeScratch
+        CACHE_SIZE = 64
+        CACHE_MASK = CACHE_SIZE - 1
+
+        getter attr_io : IO::Memory
+        getter name_cache : Slice(String?)
+        getter attr_cache : Slice(String?)
+        property last_trace_raw : StaticArray(UInt8, 16)
+        property last_trace_len : Int32
+        property last_trace_hex : String
+
+        def initialize
+          @attr_io = IO::Memory.new(256)
+          @name_cache = Slice(String?).new(CACHE_SIZE, nil)
+          @attr_cache = Slice(String?).new(CACHE_SIZE, nil)
+          @last_trace_raw = StaticArray(UInt8, 16).new(0_u8)
+          @last_trace_len = -1
+          @last_trace_hex = ""
+        end
+
+        @[AlwaysInline]
+        def intern_name(slice : Bytes) : String
+          return "" if slice.empty?
+          intern_into(@name_cache, slice)
+        end
+
+        @[AlwaysInline]
+        def intern_attr(slice : Bytes) : String
+          intern_into(@attr_cache, slice)
+        end
+
+        @[AlwaysInline]
+        def hex_trace_id(slice : Bytes) : String
+          len = slice.size
+          return "" if len == 0
+          if len == 16 && @last_trace_len == 16 &&
+             LibC.memcmp(@last_trace_raw.to_unsafe.as(Void*), slice.to_unsafe.as(Void*), 16_u64) == 0
+            return @last_trace_hex
+          end
+          hex = OtlpProto.fast_hexstring(slice)
+          if len == 16
+            Intrinsics.memcpy(@last_trace_raw.to_unsafe.as(Void*), slice.to_unsafe.as(Void*), 16_u64, false)
+            @last_trace_len = 16
+            @last_trace_hex = hex
+          end
+          hex
+        end
+
+        @[AlwaysInline]
+        private def intern_into(cache : Slice(String?), slice : Bytes) : String
+          len = slice.size
+          ptr = slice.to_unsafe
+          # Fast hash sampling start, middle, end + length
+          h = len.to_u32 &* 0x9e3779b1_u32
+          if len >= 4
+            w0 = 0_u32
+            w1 = 0_u32
+            Intrinsics.memcpy(pointerof(w0).as(Void*), ptr.as(Void*), 4_u64, false)
+            Intrinsics.memcpy(pointerof(w1).as(Void*), (ptr + (len - 4)).as(Void*), 4_u64, false)
+            h ^= w0 &* 0x85ebca6b_u32
+            h ^= w1 &* 0xc2b2ae35_u32
+            h ^= ptr[len >> 1].to_u32 << 16
+          else
+            len.times { |i| h = (h &* 31_u32) ^ ptr[i].to_u32 }
+          end
+          h ^= h >> 16
+          slot = (h & CACHE_MASK).to_i32
+          if existing = cache[slot]
+            if existing.bytesize == len && LibC.memcmp(existing.to_unsafe.as(Void*), ptr.as(Void*), len.to_u64) == 0
+              return existing
+            end
+          end
+          str = String.new(slice)
+          cache[slot] = str
+          str
+        end
+      end
+
+      @[AlwaysInline]
+      def fast_hexstring(bytes : Bytes) : String
+        len = bytes.size
+        return "" if len == 0
+        out_len = len * 2
+        String.new(out_len) do |buf|
+          src = bytes.to_unsafe
+          dst16 = buf.as(Pointer(UInt16))
+          lut = HEX_DIGITS_LUT.to_unsafe
+          i = 0
+          while i < len
+            dst16[i] = lut[src[i]]
+            i += 1
+          end
+          {out_len, out_len}
+        end
+      end
+
+      def decode_traces(bytes : Bytes, tenant_id : String = "default") : Array(OtelSpan)
+        return [] of OtelSpan if bytes.empty?
+        est = Math.max(16, bytes.size // 128)
+        spans = Array(OtelSpan).new(est)
+        scratch = TraceDecodeScratch.new
+
+        cur = ProtoCursor.new(bytes)
+        while cur.remaining?
+          tag = cur.read_varint
+          fn = (tag >> 3).to_i32
+          wt = (tag & 0x07_u64).to_i32
+          if fn == 1 && wt == Querious::Flight::Protobuf::WIRE_LEN
+            decode_resource_spans_fast(cur.read_slice, spans, tenant_id, scratch)
+          else
+            cur.skip(wt)
           end
         end
         spans
@@ -2290,6 +2525,404 @@ module Querious
         end
         w.write_fixed32_field(16, sp.flags) if sp.flags > 0
         w.to_slice
+      end
+
+      private def decode_resource_spans_fast(
+        bytes : Bytes,
+        out_spans : Array(OtelSpan),
+        tenant_id : String,
+        scratch : TraceDecodeScratch,
+      ) : Nil
+        service_name = ""
+        res_attrs_json = "{}"
+        rs_schema_url = ""
+        scope_spans_slices = [] of Bytes
+
+        cur = ProtoCursor.new(bytes)
+        while cur.remaining?
+          tag = cur.read_varint
+          fn = (tag >> 3).to_i32
+          wt = (tag & 0x07_u64).to_i32
+          case fn
+          when 1 then service_name, res_attrs_json = decode_resource(cur.read_slice)
+          when 2 then scope_spans_slices << cur.read_slice
+          when 3 then rs_schema_url = cur.read_string
+          else        cur.skip(wt)
+          end
+        end
+
+        scope_spans_slices.each do |blob|
+          scope_name = ""
+          scope_ver = ""
+          scope_attrs_json = "{}"
+          ss_schema_url = rs_schema_url
+          span_slices = [] of Bytes
+
+          sc = ProtoCursor.new(blob)
+          while sc.remaining?
+            tag = sc.read_varint
+            sfn = (tag >> 3).to_i32
+            swt = (tag & 0x07_u64).to_i32
+            case sfn
+            when 1 then scope_name, scope_ver, scope_attrs_json = decode_scope(sc.read_slice)
+            when 2 then span_slices << sc.read_slice
+            when 3 then ss_schema_url = sc.read_string
+            else        sc.skip(swt)
+            end
+          end
+
+          span_slices.each do |sb|
+            out_spans << decode_span_fast(sb, service_name, res_attrs_json, scope_name, scope_ver, scope_attrs_json, ss_schema_url, tenant_id, scratch)
+          end
+        end
+      end
+
+      private def decode_span_fast(
+        bytes : Bytes,
+        service_name : String,
+        res_attrs_json : String,
+        scope_name : String,
+        scope_ver : String,
+        scope_attrs_json : String,
+        schema_url : String,
+        tenant_id : String,
+        scratch : TraceDecodeScratch,
+      ) : OtelSpan
+        trace_id = ""
+        span_id = ""
+        trace_state = ""
+        parent_span_id = ""
+        name = ""
+        kind = 0
+        start_ns = 0_i64
+        end_ns = 0_i64
+        status_code = 0
+        status_msg = ""
+        flags = 0_u32
+        dropped_attrs = 0_u32
+        dropped_events = 0_u32
+        dropped_links = 0_u32
+        events : Array(OtelSpanEvent)? = nil
+        links : Array(OtelSpanLink)? = nil
+        attr_count = 0
+        attr_io = scratch.attr_io
+
+        cur = ProtoCursor.new(bytes)
+        while cur.remaining?
+          tag = cur.read_varint
+          fn = (tag >> 3).to_i32
+          wt = (tag & 0x07_u64).to_i32
+          case fn
+          when  1 then trace_id = scratch.hex_trace_id(cur.read_slice)
+          when  2 then span_id = fast_hexstring(cur.read_slice)
+          when  3 then trace_state = cur.read_string
+          when  4 then parent_span_id = fast_hexstring(cur.read_slice)
+          when  5 then name = scratch.intern_name(cur.read_slice)
+          when  6 then kind = cur.read_int32
+          when  7 then start_ns = cur.read_fixed64.to_i64!
+          when  8 then end_ns = cur.read_fixed64.to_i64!
+          when  9
+            kv_slice = cur.read_slice
+            if attr_count == 0
+              attr_io.clear
+              attr_io.write_byte('{'.ord.to_u8)
+            end
+            if append_kv_json(kv_slice, attr_io, attr_count > 0)
+              attr_count += 1
+            end
+          when 10 then dropped_attrs = cur.read_uint32
+          when 11
+            ev_list = events ||= [] of OtelSpanEvent
+            ev_list << decode_span_event_fast(cur.read_slice)
+          when 12 then dropped_events = cur.read_uint32
+          when 13
+            lk_list = links ||= [] of OtelSpanLink
+            lk_list << decode_span_link_fast(cur.read_slice)
+          when 14 then dropped_links = cur.read_uint32
+          when 15
+            st = ProtoCursor.new(cur.read_slice)
+            while st.remaining?
+              stag = st.read_varint
+              sfn = (stag >> 3).to_i32
+              swt = (stag & 0x07_u64).to_i32
+              case sfn
+              when 2 then status_msg = st.read_string
+              when 3 then status_code = st.read_int32
+              else        st.skip(swt)
+              end
+            end
+          when 16 then flags = cur.read_fixed32
+          else         cur.skip(wt)
+          end
+        end
+
+        attrs_json = if attr_count == 0
+                       "{}"
+                     else
+                       attr_io.write_byte('}'.ord.to_u8)
+                       scratch.intern_attr(attr_io.to_slice)
+                     end
+
+        OtelSpan.new(
+          start_time_unix_nano: start_ns,
+          end_time_unix_nano: end_ns,
+          service_name: service_name,
+          trace_id: trace_id,
+          span_id: span_id,
+          parent_span_id: parent_span_id,
+          name: name,
+          status_code: status_code,
+          attributes_json: attrs_json,
+          status_message: status_msg,
+          trace_state: trace_state,
+          flags: flags,
+          kind: kind,
+          events: events || EMPTY_EVENTS,
+          links: links || EMPTY_LINKS,
+          schema_url: schema_url,
+          dropped_attributes_count: dropped_attrs,
+          dropped_events_count: dropped_events,
+          dropped_links_count: dropped_links,
+          resource_attributes_json: res_attrs_json,
+          scope_name: scope_name,
+          scope_version: scope_ver,
+          scope_attributes_json: scope_attrs_json,
+          tenant_id: tenant_id,
+        )
+      end
+
+      @[AlwaysInline]
+      private def append_json_string_bytes(slice : Bytes, io : IO::Memory) : Nil
+        ptr = slice.to_unsafe
+        len = slice.size
+        needs_escape = false
+        i = 0
+        while i < len
+          b = ptr[i]
+          if b < 0x20_u8 || b == '"'.ord.to_u8 || b == '\\'.ord.to_u8
+            needs_escape = true
+            break
+          end
+          i += 1
+        end
+
+        if !needs_escape
+          io.write_byte('"'.ord.to_u8)
+          io.write(slice) if len > 0
+          io.write_byte('"'.ord.to_u8)
+        else
+          String.new(slice).to_json(io)
+        end
+      end
+
+      private def append_kv_json(bytes : Bytes, io : IO::Memory, need_comma : Bool) : Bool
+        key_slice = Bytes.empty
+        val_slice = Bytes.empty
+        has_val = false
+
+        cur = ProtoCursor.new(bytes)
+        while cur.remaining?
+          tag = cur.read_varint
+          fn = (tag >> 3).to_i32
+          wt = (tag & 0x07_u64).to_i32
+          case fn
+          when 1 then key_slice = cur.read_slice
+          when 2
+            val_slice = cur.read_slice
+            has_val = true
+          else
+            cur.skip(wt)
+          end
+        end
+
+        return false if key_slice.empty?
+        io.write_byte(','.ord.to_u8) if need_comma
+        append_json_string_bytes(key_slice, io)
+        io.write_byte(':'.ord.to_u8)
+        if has_val
+          append_any_value_json(val_slice, io)
+        else
+          io.write(%("").to_slice)
+        end
+        true
+      end
+
+      private def append_any_value_json(bytes : Bytes, io : IO::Memory) : Nil
+        if bytes.empty?
+          io.write(%("").to_slice)
+          return
+        end
+
+        written = false
+        cur = ProtoCursor.new(bytes)
+        while cur.remaining?
+          tag = cur.read_varint
+          fn = (tag >> 3).to_i32
+          wt = (tag & 0x07_u64).to_i32
+          case fn
+          when 1
+            append_json_string_bytes(cur.read_slice, io)
+            written = true
+            break
+          when 2
+            io.write(cur.read_bool ? "true".to_slice : "false".to_slice)
+            written = true
+            break
+          when 3
+            write_i64_ascii(cur.read_int64, io)
+            written = true
+            break
+          when 4
+            d = cur.read_double
+            if d.finite?
+              d.to_s(io)
+            else
+              d.to_json(io)
+            end
+            written = true
+            break
+          when 5
+            io.write_byte('['.ord.to_u8)
+            first = true
+            ac = ProtoCursor.new(cur.read_slice)
+            while ac.remaining?
+              atag = ac.read_varint
+              afn = (atag >> 3).to_i32
+              awt = (atag & 0x07_u64).to_i32
+              if afn == 1 && awt == Querious::Flight::Protobuf::WIRE_LEN
+                io.write_byte(','.ord.to_u8) unless first
+                append_any_value_json(ac.read_slice, io)
+                first = false
+              else
+                ac.skip(awt)
+              end
+            end
+            io.write_byte(']'.ord.to_u8)
+            written = true
+            break
+          when 6
+            io.write_byte('{'.ord.to_u8)
+            count = 0
+            kc = ProtoCursor.new(cur.read_slice)
+            while kc.remaining?
+              ktag = kc.read_varint
+              kfn = (ktag >> 3).to_i32
+              kwt = (ktag & 0x07_u64).to_i32
+              if kfn == 1 && kwt == Querious::Flight::Protobuf::WIRE_LEN
+                if append_kv_json(kc.read_slice, io, count > 0)
+                  count += 1
+                end
+              else
+                kc.skip(kwt)
+              end
+            end
+            io.write_byte('}'.ord.to_u8)
+            written = true
+            break
+          when 7
+            Base64.strict_encode(cur.read_slice).to_json(io)
+            written = true
+            break
+          else
+            cur.skip(wt)
+          end
+        end
+
+        io.write(%("").to_slice) unless written
+      end
+
+      @[AlwaysInline]
+      private def write_i64_ascii(v : Int64, io : IO::Memory) : Nil
+        if v == 0_i64
+          io.write_byte('0'.ord.to_u8)
+          return
+        end
+        buf = uninitialized StaticArray(UInt8, 24)
+        idx = 24
+        neg = v < 0_i64
+        n = neg ? (0_u64 &- v.to_u64!) : v.to_u64!
+        while n > 0_u64
+          idx -= 1
+          buf[idx] = ('0'.ord.to_u64 + (n % 10_u64)).to_u8
+          n //= 10_u64
+        end
+        if neg
+          idx -= 1
+          buf[idx] = '-'.ord.to_u8
+        end
+        io.write(Bytes.new(buf.to_unsafe + idx, 24 - idx))
+      end
+
+      private def decode_span_event_fast(bytes : Bytes) : OtelSpanEvent
+        time_ns = 0_i64
+        name = ""
+        dropped = 0_u32
+        attr_io : IO::Memory? = nil
+        attr_count = 0
+        cur = ProtoCursor.new(bytes)
+        while cur.remaining?
+          tag = cur.read_varint
+          fn = (tag >> 3).to_i32
+          wt = (tag & 0x07_u64).to_i32
+          case fn
+          when 1 then time_ns = cur.read_fixed64.to_i64!
+          when 2 then name = cur.read_string
+          when 3
+            aio = attr_io ||= begin
+              m = IO::Memory.new(64)
+              m.write_byte('{'.ord.to_u8)
+              m
+            end
+            attr_count += 1 if append_kv_json(cur.read_slice, aio, attr_count > 0)
+          when 4 then dropped = cur.read_uint32
+          else        cur.skip(wt)
+          end
+        end
+        attrs_json = if attr_count > 0 && (aio = attr_io)
+                       aio.write_byte('}'.ord.to_u8)
+                       String.new(aio.to_slice)
+                     else
+                       "{}"
+                     end
+        OtelSpanEvent.new(time_ns, name, attrs_json, dropped)
+      end
+
+      private def decode_span_link_fast(bytes : Bytes) : OtelSpanLink
+        trace_id = ""
+        span_id = ""
+        trace_state = ""
+        dropped = 0_u32
+        flags = 0_u32
+        attr_io : IO::Memory? = nil
+        attr_count = 0
+        cur = ProtoCursor.new(bytes)
+        while cur.remaining?
+          tag = cur.read_varint
+          fn = (tag >> 3).to_i32
+          wt = (tag & 0x07_u64).to_i32
+          case fn
+          when 1 then trace_id = fast_hexstring(cur.read_slice)
+          when 2 then span_id = fast_hexstring(cur.read_slice)
+          when 3 then trace_state = cur.read_string
+          when 4
+            aio = attr_io ||= begin
+              m = IO::Memory.new(64)
+              m.write_byte('{'.ord.to_u8)
+              m
+            end
+            attr_count += 1 if append_kv_json(cur.read_slice, aio, attr_count > 0)
+          when 5 then dropped = cur.read_uint32
+          when 6 then flags = cur.read_fixed32
+          else        cur.skip(wt)
+          end
+        end
+        attrs_json = if attr_count > 0 && (aio = attr_io)
+                       aio.write_byte('}'.ord.to_u8)
+                       String.new(aio.to_slice)
+                     else
+                       "{}"
+                     end
+        OtelSpanLink.new(trace_id, span_id, trace_state, attrs_json, dropped, flags)
       end
 
       private def decode_resource_spans(bytes : Bytes, out_spans : Array(OtelSpan), tenant_id : String) : Nil
