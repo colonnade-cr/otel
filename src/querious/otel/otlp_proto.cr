@@ -1724,9 +1724,9 @@ module Querious
           when 6
             k, v = decode_key_value(r.read_bytes)
             attrs[k] = v unless k.empty?
-          when 7  then dropped_attrs = r.read_uint32
-          when 8  then trace_flags = r.read_fixed32
-          when 9  then trace_id = r.read_bytes.hexstring
+          when  7 then dropped_attrs = r.read_uint32
+          when  8 then trace_flags = r.read_fixed32
+          when  9 then trace_id = r.read_bytes.hexstring
           when 10 then span_id = r.read_bytes.hexstring
           when 11 then observed_ns = r.read_fixed64.to_i64!
           when 12 then event_name = r.read_string
@@ -2330,14 +2330,14 @@ module Querious
             when 1
               k, v = decode_key_value(dr.read_bytes)
               attrs[k] = v unless k.empty?
-            when 2 then start_ns = dr.read_fixed64.to_i64!
-            when 3 then time_ns = dr.read_fixed64.to_i64!
-            when 4 then count = dr.read_fixed64
-            when 5 then sum_val = dr.read_double
-            when 6 then scale = dr.read_sint32 # ZigZag sint32!
-            when 7 then zero_count = dr.read_fixed64
-            when 8 then pos_offset, pos_counts = decode_exp_histogram_buckets(dr.read_bytes)
-            when 9 then neg_offset, neg_counts = decode_exp_histogram_buckets(dr.read_bytes)
+            when  2 then start_ns = dr.read_fixed64.to_i64!
+            when  3 then time_ns = dr.read_fixed64.to_i64!
+            when  4 then count = dr.read_fixed64
+            when  5 then sum_val = dr.read_double
+            when  6 then scale = dr.read_sint32 # ZigZag sint32!
+            when  7 then zero_count = dr.read_fixed64
+            when  8 then pos_offset, pos_counts = decode_exp_histogram_buckets(dr.read_bytes)
+            when  9 then neg_offset, neg_counts = decode_exp_histogram_buckets(dr.read_bytes)
             when 10 then flags = dr.read_uint32
             when 11 then exemplars << decode_exemplar(dr.read_bytes)
             when 12 then min_val = dr.read_double
@@ -2613,15 +2613,15 @@ module Querious
           fn = (tag >> 3).to_i32
           wt = (tag & 0x07_u64).to_i32
           case fn
-          when  1 then trace_id = scratch.hex_trace_id(cur.read_slice)
-          when  2 then span_id = fast_hexstring(cur.read_slice)
-          when  3 then trace_state = cur.read_string
-          when  4 then parent_span_id = fast_hexstring(cur.read_slice)
-          when  5 then name = scratch.intern_name(cur.read_slice)
-          when  6 then kind = cur.read_int32
-          when  7 then start_ns = cur.read_fixed64.to_i64!
-          when  8 then end_ns = cur.read_fixed64.to_i64!
-          when  9
+          when 1 then trace_id = scratch.hex_trace_id(cur.read_slice)
+          when 2 then span_id = fast_hexstring(cur.read_slice)
+          when 3 then trace_state = cur.read_string
+          when 4 then parent_span_id = fast_hexstring(cur.read_slice)
+          when 5 then name = scratch.intern_name(cur.read_slice)
+          when 6 then kind = cur.read_int32
+          when 7 then start_ns = cur.read_fixed64.to_i64!
+          when 8 then end_ns = cur.read_fixed64.to_i64!
+          when 9
             kv_slice = cur.read_slice
             if attr_count == 0
               attr_io.clear
@@ -2994,15 +2994,15 @@ module Querious
         r = WireReader.new(bytes)
         r.each_field do |fn, wt|
           case fn
-          when  1 then trace_id = r.read_bytes.hexstring
-          when  2 then span_id = r.read_bytes.hexstring
-          when  3 then trace_state = r.read_string
-          when  4 then parent_span_id = r.read_bytes.hexstring
-          when  5 then name = r.read_string
-          when  6 then kind = r.read_int32
-          when  7 then start_ns = r.read_fixed64.to_i64!
-          when  8 then end_ns = r.read_fixed64.to_i64!
-          when  9
+          when 1 then trace_id = r.read_bytes.hexstring
+          when 2 then span_id = r.read_bytes.hexstring
+          when 3 then trace_state = r.read_string
+          when 4 then parent_span_id = r.read_bytes.hexstring
+          when 5 then name = r.read_string
+          when 6 then kind = r.read_int32
+          when 7 then start_ns = r.read_fixed64.to_i64!
+          when 8 then end_ns = r.read_fixed64.to_i64!
+          when 9
             k, v = decode_key_value(r.read_bytes)
             attrs[k] = v unless k.empty?
           when 10 then dropped_attrs = r.read_uint32

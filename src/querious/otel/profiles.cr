@@ -464,7 +464,7 @@ module Querious
             functions[id] = {name_i, sys_i, file_i, start_ln}
           when 6 # string_table
             string_table << r.read_string
-          when 9  then time_nanos = r.read_int64
+          when  9 then time_nanos = r.read_int64
           when 10 then duration_nanos = r.read_int64
           when 11 then period_type_raw = decode_pprof_value_type(r.read_bytes)
           when 12 then period = r.read_int64
@@ -863,10 +863,10 @@ module Querious
           when 2 then sample_blobs << r.read_bytes
           when 3
             wt == Querious::Flight::Protobuf::WIRE_LEN ? r.read_packed_int32s(loc_indices) : (loc_indices << r.read_int32)
-          when 4 then time_ns = (wt == Querious::Flight::Protobuf::WIRE_FIXED64) ? r.read_fixed64.to_i64! : r.read_int64
-          when 5 then duration_ns = r.read_int64
-          when 6 then period_type = decode_value_type(r.read_bytes, dict).label
-          when 7 then period = r.read_int64
+          when  4 then time_ns = (wt == Querious::Flight::Protobuf::WIRE_FIXED64) ? r.read_fixed64.to_i64! : r.read_int64
+          when  5 then duration_ns = r.read_int64
+          when  6 then period_type = decode_value_type(r.read_bytes, dict).label
+          when  7 then period = r.read_int64
           when 10 then profile_id = r.read_bytes.hexstring
           when 14
             wt == Querious::Flight::Protobuf::WIRE_LEN ? r.read_packed_int32s(prof_attr_indices) : (prof_attr_indices << r.read_int32)

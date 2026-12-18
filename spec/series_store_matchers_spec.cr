@@ -37,12 +37,12 @@ describe "SeriesStore Inverted Label Matchers (=, !=, =~, !~)" do
       %{http_requests_total{host=~"host-0[1-5]"}},
       %{{host=~"host-0[1-3]",env!="dev"}},
       %{http_requests_total{env!~"dev|staging",host=~"host-1.*"}},
-      %{http_requests_total{region=~".*"}},          # matches empty string (missing label) too!
-      %{http_requests_total{region=~"us-east|"}},     # matches both "us-east" and missing label!
-      %{http_requests_total{region=""}},              # matches ONLY series without region!
-      %{http_requests_total{region!=""}},             # matches ONLY series WITH region!
-      %{http_requests_total{region!~"us-.*"}},        # matches series without region!
-      %{http_requests_total{region!~""}},             # matches ONLY series WITH region!
+      %{http_requests_total{region=~".*"}},       # matches empty string (missing label) too!
+      %{http_requests_total{region=~"us-east|"}}, # matches both "us-east" and missing label!
+      %{http_requests_total{region=""}},          # matches ONLY series without region!
+      %{http_requests_total{region!=""}},         # matches ONLY series WITH region!
+      %{http_requests_total{region!~"us-.*"}},    # matches series without region!
+      %{http_requests_total{region!~""}},         # matches ONLY series WITH region!
     ]
 
     selectors.each do |sel_str|
