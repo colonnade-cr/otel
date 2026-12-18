@@ -3376,7 +3376,12 @@ module Querious
         private def format_prom_value(v : Float64) : String
           return "NaN" if v.nan?
           return v > 0 ? "+Inf" : "-Inf" if v.infinite?
-          v.to_s
+          return "0" if v == 0.0
+          if v == v.trunc && v.abs <= 9_007_199_254_740_992.0
+            v.to_i64.to_s
+          else
+            v.to_s
+          end
         end
 
         private def write_success(res : HTTP::Server::Response, & : JSON::Builder ->) : Nil

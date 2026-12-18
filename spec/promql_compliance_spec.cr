@@ -554,5 +554,55 @@ describe "PromQL & Grafana Prometheus Datasource Compliance" do
         end
       end
     end
+
+    it "formats whole-number floats without trailing .0 in PromQL HTTP JSON responses (including > bool)" do
+      with_checked_pool do |pool|
+        base_s = 1_700_000_000_i64
+        points = [
+          Querious::Otel::OtelMetricPoint.new(
+            time_unix_nano: base_s * 1_000_000_000_i64,
+            service_name: "svc",
+            name: "set_a",
+            metric_type: "gauge",
+            value: 80.0,
+            attributes_json: %({"env":"prod"}),
+          ),
+          Querious::Otel::OtelMetricPoint.new(
+            time_unix_nano: base_s * 1_000_000_000_i64,
+            service_name: "svc",
+            name: "set_a",
+            metric_type: "gauge",
+            value: 30.0,
+            attributes_json: %({"env":"staging"}),
+          ),
+        ]
+        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+        batch = Querious::Otel::OtelBatchEncoder.encode_metrics(points, pool)
+        session.register_batches("otel_metrics", Querious::Otel::METRICS_SCHEMA, [batch])
+        begin
+          engine = Querious::Otel::PromQL::Engine.new(session)
+          http_api = Querious::Otel::PromQL::HttpApiHandler.new(engine)
+
+          status, parsed = call_promql_http(
+            http_api,
+            "/api/v1/query",
+            method: "POST",
+            body: "query=set_a+%3E+bool+50&time=#{base_s}",
+            content_type: "application/x-www-form-urlencoded",
+          )
+          status.should eq(HTTP::Status::OK)
+          parsed["status"].as_s.should eq("success")
+          results = parsed["data"]["result"].as_a
+          by_env = {} of String => String
+          results.each do |item|
+            by_env[item["metric"]["env"].as_s] = item["value"][1].as_s
+          end
+          by_env["prod"].should eq("1")
+          by_env["staging"].should eq("0")
+        ensure
+          batch.release
+        end
+      end
+    end
   end
 end
