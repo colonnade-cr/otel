@@ -429,12 +429,20 @@ module Querious
       ) : Array(OtelProfileSample)
         return [] of OtelProfileSample if bytes.empty?
 
-        raw = if bytes.size >= 2 && bytes[0] == 0x1F_u8 && bytes[1] == 0x8B_u8
-                Compression.decompress_gzip(bytes, max_decompressed_bytes)
-              else
-                bytes
-              end
+        if bytes.size >= 2 && bytes[0] == 0x1F_u8 && bytes[1] == 0x8B_u8
+          Compression.with_decompressed(bytes, "gzip", max_decompressed_bytes) do |raw|
+            decode_pprof_raw(raw, service_name, tenant_id)
+          end
+        else
+          decode_pprof_raw(bytes, service_name, tenant_id)
+        end
+      end
 
+      private def decode_pprof_raw(
+        raw : Bytes,
+        service_name : String,
+        tenant_id : String,
+      ) : Array(OtelProfileSample)
         string_table = [] of String
         sample_types_raw = [] of {Int64, Int64}
         sample_blobs = [] of Bytes

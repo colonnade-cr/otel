@@ -223,10 +223,87 @@ module Querious
           end
         end
 
-        # Read bounded body & decompress gzip/zstd safely
-        body_bytes = begin
-          raw = read_request_body(req)
-          decompress_body(raw, req.headers["Content-Encoding"]?)
+        # Read bounded body & decompress gzip/zstd/snappy into pooled off-GC buffers
+        # so the decoder reads straight from `Bytes` with zero GC payload copies.
+        signal : Symbol = :traces
+        partial : ExportPartialSuccess? = nil
+        event_count = 0_i64
+        handled_error = false
+
+        begin
+          with_request_body(req) do |raw|
+            Compression.with_decompressed(raw, req.headers["Content-Encoding"]?, @max_decompressed_bytes) do |body_bytes|
+              @requests_received.add(1_i64)
+
+              # Enforce ingest byte quota before decoding
+              if qe = @quota_enforcer
+                begin
+                  qe.check_ingest!(tenant_id, bytes: body_bytes.size.to_i64)
+                rescue ex : Security::QuotaExceededError
+                  res.headers["Retry-After"] = ex.retry_after_seconds.to_s
+                  write_rpc_error(res, HTTP::Status::TOO_MANY_REQUESTS, RpcStatus::CODE_RESOURCE_EXHAUSTED, ex.message || "Quota exceeded", is_json)
+                  handled_error = true
+                  next
+                end
+              end
+
+              begin
+                case path
+                when "/v1/logs"
+                  signal = :logs
+                  records = is_json ? OtlpProto.decode_logs_json(body_bytes, tenant_id) : OtlpProto.decode_logs(body_bytes, tenant_id)
+                  event_count = records.size.to_i64
+                  check_event_quota!(tenant_id, event_count)
+                  if pipe = @pipeline
+                    partial = pipe.process_logs(records).partial_success
+                  else
+                    @hub.push_logs(records)
+                  end
+                  @usage_meter.try(&.record_ingest(tenant_id, bytes: body_bytes.size.to_i64, logs: event_count))
+                when "/v1/metrics"
+                  signal = :metrics
+                  points = is_json ? OtlpProto.decode_metrics_json(body_bytes, tenant_id) : OtlpProto.decode_metrics(body_bytes, tenant_id)
+                  event_count = points.size.to_i64
+                  check_event_quota!(tenant_id, event_count)
+                  if pipe = @pipeline
+                    partial = pipe.process_metrics(points).partial_success
+                  else
+                    @hub.push_metrics(points)
+                  end
+                  @usage_meter.try(&.record_ingest(tenant_id, bytes: body_bytes.size.to_i64, datapoints: event_count))
+                when "/v1/traces"
+                  signal = :traces
+                  spans = is_json ? OtlpProto.decode_traces_json(body_bytes, tenant_id) : OtlpProto.decode_traces(body_bytes, tenant_id)
+                  event_count = spans.size.to_i64
+                  check_event_quota!(tenant_id, event_count)
+                  if pipe = @pipeline
+                    partial = pipe.process_traces(spans).partial_success
+                  else
+                    @hub.push_traces(spans)
+                  end
+                  @usage_meter.try(&.record_ingest(tenant_id, bytes: body_bytes.size.to_i64, spans: event_count))
+                else # "/v1development/profiles"
+                  signal = :profiles
+                  samples = is_json ? ProfilesCodec.decode_otlp_profiles_json(body_bytes, tenant_id) : ProfilesCodec.decode_otlp_profiles(body_bytes, tenant_id)
+                  event_count = samples.size.to_i64
+                  check_event_quota!(tenant_id, event_count)
+                  if pipe = @pipeline
+                    partial = pipe.process_profiles(samples).partial_success
+                  else
+                    @hub.push_profiles(samples)
+                  end
+                  @usage_meter.try(&.record_ingest(tenant_id, bytes: body_bytes.size.to_i64, profiles: event_count))
+                end
+              rescue ex : Security::QuotaExceededError
+                res.headers["Retry-After"] = ex.retry_after_seconds.to_s
+                write_rpc_error(res, HTTP::Status::TOO_MANY_REQUESTS, RpcStatus::CODE_RESOURCE_EXHAUSTED, ex.message || "Quota exceeded", is_json)
+                handled_error = true
+              rescue ex : JSON::ParseException | Querious::Error
+                write_rpc_error(res, HTTP::Status::BAD_REQUEST, RpcStatus::CODE_INVALID_ARGUMENT, "Invalid OTLP payload: #{ex.message}", is_json)
+                handled_error = true
+              end
+            end
+          end
         rescue ex : PayloadTooLargeError
           write_rpc_error(res, HTTP::Status::PAYLOAD_TOO_LARGE, RpcStatus::CODE_RESOURCE_EXHAUSTED, ex.message || "Payload too large", is_json)
           return
@@ -235,78 +312,7 @@ module Querious
           return
         end
 
-        @requests_received.add(1_i64)
-
-        # Enforce ingest byte quota before decoding
-        if qe = @quota_enforcer
-          begin
-            qe.check_ingest!(tenant_id, bytes: body_bytes.size.to_i64)
-          rescue ex : Security::QuotaExceededError
-            res.headers["Retry-After"] = ex.retry_after_seconds.to_s
-            write_rpc_error(res, HTTP::Status::TOO_MANY_REQUESTS, RpcStatus::CODE_RESOURCE_EXHAUSTED, ex.message || "Quota exceeded", is_json)
-            return
-          end
-        end
-
-        signal : Symbol
-        partial : ExportPartialSuccess? = nil
-        event_count = 0_i64
-
-        begin
-          case path
-          when "/v1/logs"
-            signal = :logs
-            records = is_json ? OtlpProto.decode_logs_json(body_bytes, tenant_id) : OtlpProto.decode_logs(body_bytes, tenant_id)
-            event_count = records.size.to_i64
-            check_event_quota!(tenant_id, event_count)
-            if pipe = @pipeline
-              partial = pipe.process_logs(records).partial_success
-            else
-              @hub.push_logs(records)
-            end
-            @usage_meter.try(&.record_ingest(tenant_id, bytes: body_bytes.size.to_i64, logs: event_count))
-          when "/v1/metrics"
-            signal = :metrics
-            points = is_json ? OtlpProto.decode_metrics_json(body_bytes, tenant_id) : OtlpProto.decode_metrics(body_bytes, tenant_id)
-            event_count = points.size.to_i64
-            check_event_quota!(tenant_id, event_count)
-            if pipe = @pipeline
-              partial = pipe.process_metrics(points).partial_success
-            else
-              @hub.push_metrics(points)
-            end
-            @usage_meter.try(&.record_ingest(tenant_id, bytes: body_bytes.size.to_i64, datapoints: event_count))
-          when "/v1/traces"
-            signal = :traces
-            spans = is_json ? OtlpProto.decode_traces_json(body_bytes, tenant_id) : OtlpProto.decode_traces(body_bytes, tenant_id)
-            event_count = spans.size.to_i64
-            check_event_quota!(tenant_id, event_count)
-            if pipe = @pipeline
-              partial = pipe.process_traces(spans).partial_success
-            else
-              @hub.push_traces(spans)
-            end
-            @usage_meter.try(&.record_ingest(tenant_id, bytes: body_bytes.size.to_i64, spans: event_count))
-          else # "/v1development/profiles"
-            signal = :profiles
-            samples = is_json ? ProfilesCodec.decode_otlp_profiles_json(body_bytes, tenant_id) : ProfilesCodec.decode_otlp_profiles(body_bytes, tenant_id)
-            event_count = samples.size.to_i64
-            check_event_quota!(tenant_id, event_count)
-            if pipe = @pipeline
-              partial = pipe.process_profiles(samples).partial_success
-            else
-              @hub.push_profiles(samples)
-            end
-            @usage_meter.try(&.record_ingest(tenant_id, bytes: body_bytes.size.to_i64, profiles: event_count))
-          end
-        rescue ex : Security::QuotaExceededError
-          res.headers["Retry-After"] = ex.retry_after_seconds.to_s
-          write_rpc_error(res, HTTP::Status::TOO_MANY_REQUESTS, RpcStatus::CODE_RESOURCE_EXHAUSTED, ex.message || "Quota exceeded", is_json)
-          return
-        rescue ex : JSON::ParseException | Querious::Error
-          write_rpc_error(res, HTTP::Status::BAD_REQUEST, RpcStatus::CODE_INVALID_ARGUMENT, "Invalid OTLP payload: #{ex.message}", is_json)
-          return
-        end
+        return if handled_error
 
         res.status = HTTP::Status::OK
         if is_json
@@ -342,44 +348,29 @@ module Querious
           end
         end
 
-        raw_body = begin
-          read_request_body(req)
-        rescue ex : PayloadTooLargeError
-          res.status = HTTP::Status::PAYLOAD_TOO_LARGE
-          res.content_type = "text/plain"
-          res.print(ex.message || "Payload too large")
-          return
-        end
-
-        if qe = @quota_enforcer
-          begin
-            qe.check_ingest!(tenant_id, bytes: raw_body.size.to_i64)
-          rescue ex : Security::QuotaExceededError
-            res.headers["Retry-After"] = ex.retry_after_seconds.to_s
-            res.status = HTTP::Status::TOO_MANY_REQUESTS
-            res.content_type = "text/plain"
-            res.print(ex.message || "Quota exceeded")
-            return
-          end
-        end
-
         enc = (req.headers["Content-Encoding"]? || "snappy").strip.downcase
         compressed = (enc == "snappy" || enc.empty?)
 
         begin
-          points = RemoteWriteCodec.decode(
-            raw_body,
-            tenant_id: tenant_id,
-            compressed: compressed,
-            max_decompressed_bytes: @max_decompressed_bytes,
-          )
-          check_event_quota!(tenant_id, points.size.to_i64)
-          if pipe = @pipeline
-            pipe.process_metrics(points)
-          else
-            @hub.push_metrics(points)
+          with_request_body(req) do |raw_body|
+            if qe = @quota_enforcer
+              qe.check_ingest!(tenant_id, bytes: raw_body.size.to_i64)
+            end
+
+            points = RemoteWriteCodec.decode(
+              raw_body,
+              tenant_id: tenant_id,
+              compressed: compressed,
+              max_decompressed_bytes: @max_decompressed_bytes,
+            )
+            check_event_quota!(tenant_id, points.size.to_i64)
+            if pipe = @pipeline
+              pipe.process_metrics(points)
+            else
+              @hub.push_metrics(points)
+            end
+            @usage_meter.try(&.record_ingest(tenant_id, bytes: raw_body.size.to_i64, datapoints: points.size.to_i64))
           end
-          @usage_meter.try(&.record_ingest(tenant_id, bytes: raw_body.size.to_i64, datapoints: points.size.to_i64))
         rescue ex : PayloadTooLargeError
           res.status = HTTP::Status::PAYLOAD_TOO_LARGE
           res.content_type = "text/plain"
@@ -407,33 +398,16 @@ module Querious
         end
       end
 
-      private def read_request_body(req : HTTP::Request) : Bytes
+      private def with_request_body(req : HTTP::Request, & : Bytes ->) : Nil
         if cl = req.content_length
           if @max_body_bytes > 0 && cl > @max_body_bytes
             raise PayloadTooLargeError.new("Content-Length #{cl} exceeds limit #{@max_body_bytes}", @max_body_bytes)
           end
         end
         if io = req.body
-          Compression.read_bounded(io, @max_body_bytes)
+          Compression.with_read_bounded(io, @max_body_bytes) { |raw| yield raw }
         else
-          Bytes.empty
-        end
-      end
-
-      private def decompress_body(raw : Bytes, encoding_header : String?) : Bytes
-        return raw unless encoding_header
-        enc = encoding_header.strip.downcase
-        return raw if enc.empty? || enc == "identity"
-
-        case enc
-        when "gzip", "x-gzip"
-          Compression.decompress_gzip(raw, @max_decompressed_bytes)
-        when "zstd", "zstandard"
-          Compression.decompress_zstd(raw, @max_decompressed_bytes)
-        when "snappy"
-          Compression.decompress_snappy(raw, @max_decompressed_bytes)
-        else
-          raise Querious::Error.new("Unsupported Content-Encoding: #{enc}")
+          yield Bytes.empty
         end
       end
 

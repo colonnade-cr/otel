@@ -105,8 +105,13 @@ module Querious
         max_decompressed_bytes : Int64 = Compression::DEFAULT_MAX_DECOMPRESSED_BYTES,
       ) : Array(OtelMetricPoint)
         return [] of OtelMetricPoint if bytes.empty?
-        raw = compressed ? Compression.decompress_snappy(bytes, max_decompressed_bytes) : bytes
-        decode_proto(raw, tenant_id)
+        if compressed
+          Compression.with_decompressed(bytes, "snappy", max_decompressed_bytes) do |raw|
+            decode_proto(raw, tenant_id)
+          end
+        else
+          decode_proto(bytes, tenant_id)
+        end
       end
 
       # Decodes an uncompressed `prometheus.WriteRequest` protobuf payload.
