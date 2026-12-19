@@ -24,3 +24,6 @@ dependencies:
   querious-functions:
     github: querious-cr/functions
     branch: main
+  querious-promql:
+    github: querious-cr/promql
+    branch: main
