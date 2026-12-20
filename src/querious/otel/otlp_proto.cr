@@ -967,14 +967,13 @@ module Querious
       # ------------------------------------------------------------------
 
       def encode_traces(spans : Array(OtelSpan)) : Bytes
-        w = WireWriter.new
-        return w.to_slice if spans.empty?
+        return Bytes.empty if spans.empty?
 
-        grouped = group_by_service(spans, &.service_name)
-        grouped.each do |service_name, svc_spans|
-          w.write_message_field(1, encode_resource_spans(service_name, svc_spans))
+        with_encode_scratch do |scratch|
+          w = scratch.writer_ref
+          encode_traces_into(w, spans, scratch)
+          scratch.to_gc_bytes
         end
-        w.to_slice
       end
 
       EMPTY_EVENTS       = [] of OtelSpanEvent
@@ -991,6 +990,126 @@ module Querious
           lut[i] = lo | (hi << 8)
         end
         lut
+      end
+
+      HEX_NIBBLE_LUT = begin
+        lut = StaticArray(UInt8, 256).new(0xFF_u8)
+        10.times { |i| lut['0'.ord + i] = i.to_u8 }
+        6.times do |i|
+          lut['a'.ord + i] = (10 + i).to_u8
+          lut['A'.ord + i] = (10 + i).to_u8
+        end
+        lut
+      end
+
+      # Pooled per-encode scratch state for zero-sub-allocation OTLP trace encoding.
+      private class TraceEncodeScratch
+        DEFAULT_FW_CAP       =   262_144
+        MAX_RETAINED_FW_CAP  = 2_097_152
+        MAX_RETAINED_STR_CAP =    65_536
+        MAX_POOLED_SCRATCHES =        16
+        ATTR_CACHE_SIZE      =       128
+        ATTR_CACHE_MASK      = ATTR_CACHE_SIZE - 1
+        MAX_CACHED_ATTR_LEN  =    512
+        MAX_ATTR_ARENA_BYTES = 65_536
+
+        @fw : Querious::Flight::Protobuf::FastWriter
+        getter unescape_buf : NativeByteBuffer
+        getter attr_arena : NativeByteBuffer
+        getter attr_cache_keys : Slice(String?)
+        getter attr_cache_offs : Slice(Int32)
+        getter attr_cache_lens : Slice(Int32)
+        getter run_services : Array(String)
+        getter run_starts : Array(Int32)
+        getter run_ends : Array(Int32)
+
+        def initialize
+          @fw = Querious::Flight::Protobuf::FastWriter.new_native(DEFAULT_FW_CAP)
+          @unescape_buf = NativeByteBuffer.new(256)
+          @attr_arena = NativeByteBuffer.new(8192)
+          @attr_cache_keys = Slice(String?).new(ATTR_CACHE_SIZE, nil)
+          @attr_cache_offs = Slice(Int32).new(ATTR_CACHE_SIZE, 0)
+          @attr_cache_lens = Slice(Int32).new(ATTR_CACHE_SIZE, 0)
+          @run_services = Array(String).new(8)
+          @run_starts = Array(Int32).new(8)
+          @run_ends = Array(Int32).new(8)
+        end
+
+        def finalize
+          @fw.free
+        end
+
+        @[AlwaysInline]
+        def writer_ref : Querious::Flight::Protobuf::FastWriterRef
+          Querious::Flight::Protobuf::FastWriterRef.new(pointerof(@fw))
+        end
+
+        @[AlwaysInline]
+        def to_gc_bytes : Bytes
+          @fw.to_gc_bytes
+        end
+
+        def reset : Nil
+          if @fw.cap > MAX_RETAINED_FW_CAP
+            @fw.free
+            @fw = Querious::Flight::Protobuf::FastWriter.new_native(DEFAULT_FW_CAP)
+          else
+            @fw.clear
+          end
+          if @unescape_buf.capacity > MAX_RETAINED_STR_CAP
+            @unescape_buf.free
+            @unescape_buf = NativeByteBuffer.new(256)
+          else
+            @unescape_buf.clear
+          end
+          if @attr_arena.capacity > MAX_ATTR_ARENA_BYTES * 2
+            @attr_arena.free
+            @attr_arena = NativeByteBuffer.new(8192)
+          else
+            @attr_arena.clear
+          end
+          @attr_cache_keys.fill(nil)
+          @run_services.clear
+          @run_starts.clear
+          @run_ends.clear
+        end
+
+        @[AlwaysInline]
+        def attr_cache_slot(str : String) : Int32
+          len = str.bytesize
+          ptr = str.to_unsafe
+          h = len.to_u32 &* 0x9e3779b1_u32
+          if len >= 4
+            w0 = 0_u32
+            w1 = 0_u32
+            Intrinsics.memcpy(pointerof(w0).as(Void*), ptr.as(Void*), 4_u64, false)
+            Intrinsics.memcpy(pointerof(w1).as(Void*), (ptr + (len - 4)).as(Void*), 4_u64, false)
+            h ^= w0 &* 0x85ebca6b_u32
+            h ^= w1 &* 0xc2b2ae35_u32
+            h ^= ptr[len >> 1].to_u32 << 16
+          else
+            len.times { |i| h = (h &* 31_u32) ^ ptr[i].to_u32 }
+          end
+          h ^= h >> 16
+          (h & ATTR_CACHE_MASK).to_i32
+        end
+      end
+
+      @@encode_scratch_mutex = Mutex.new
+      @@encode_scratch_pool = Array(TraceEncodeScratch).new(TraceEncodeScratch::MAX_POOLED_SCRATCHES)
+
+      private def with_encode_scratch(& : TraceEncodeScratch -> T) : T forall T
+        scratch = @@encode_scratch_mutex.synchronize { @@encode_scratch_pool.pop? } || TraceEncodeScratch.new
+        begin
+          yield scratch
+        ensure
+          scratch.reset
+          @@encode_scratch_mutex.synchronize do
+            if @@encode_scratch_pool.size < TraceEncodeScratch::MAX_POOLED_SCRATCHES
+              @@encode_scratch_pool << scratch
+            end
+          end
+        end
       end
 
       # Zero-allocation stack cursor over a raw protobuf byte slice.
@@ -3529,6 +3648,812 @@ module Querious
       # ------------------------------------------------------------------
       # Private Protobuf Helpers: Traces
       # ------------------------------------------------------------------
+
+      private def encode_traces_into(
+        w : Querious::Flight::Protobuf::FastWriterRef,
+        spans : Array(OtelSpan),
+        scratch : TraceEncodeScratch,
+      ) : Nil
+        n = spans.size
+        return if n == 0
+        spans_ptr = spans.to_unsafe
+
+        run_svcs = scratch.run_services
+        run_starts = scratch.run_starts
+        run_ends = scratch.run_ends
+        run_svcs.clear
+        run_starts.clear
+        run_ends.clear
+
+        cur_svc = (spans_ptr + 0).value.service_name
+        run_svcs << cur_svc
+        run_starts << 0
+        interleaved = false
+
+        i = 1
+        while i < n
+          svc = (spans_ptr + i).value.service_name
+          if !svc.same?(cur_svc) && svc != cur_svc
+            # Check if svc already appeared in an earlier run
+            j = 0
+            rsz = run_svcs.size
+            while j < rsz
+              prev = run_svcs[j]
+              if svc.same?(prev) || svc == prev
+                interleaved = true
+                break
+              end
+              j += 1
+            end
+            break if interleaved
+            run_ends << i
+            run_svcs << svc
+            run_starts << i
+            cur_svc = svc
+          end
+          i += 1
+        end
+
+        if !interleaved
+          run_ends << n
+          r = 0
+          rc = run_svcs.size
+          while r < rc
+            svc_name = run_svcs[r]
+            rs_start = run_starts[r]
+            rs_end = run_ends[r]
+            encode_resource_spans_range(w, svc_name, spans_ptr, rs_start, rs_end, scratch)
+            r += 1
+          end
+        else
+          # Fallback for interleaved services: group Int32 indices (never copying OtelSpan structs)
+          groups = {} of String => Array(Int32)
+          idx = 0
+          while idx < n
+            svc = (spans_ptr + idx).value.service_name
+            list = groups[svc]?
+            if list
+              list << idx
+            else
+              groups[svc] = [idx]
+            end
+            idx += 1
+          end
+          groups.each do |svc_name, indices|
+            encode_resource_spans_indices(w, svc_name, spans_ptr, indices, scratch)
+          end
+        end
+      end
+
+      private def encode_resource_spans_range(
+        w : Querious::Flight::Protobuf::FastWriterRef,
+        service_name : String,
+        spans_ptr : Pointer(OtelSpan),
+        start_idx : Int32,
+        end_idx : Int32,
+        scratch : TraceEncodeScratch,
+      ) : Nil
+        first_ptr = spans_ptr + start_idx
+        count = end_idx - start_idx
+        res_reserve = count >= 64 ? 3 : 2
+
+        w.write_message(1, res_reserve) do
+          encode_resource_fast(w, service_name, first_ptr.value.resource_attributes_json, scratch)
+
+          w.write_message(2, res_reserve) do
+            encode_scope_fast(w, first_ptr.value.scope_name, first_ptr.value.scope_version, first_ptr.value.scope_attributes_json, scratch)
+            i = start_idx
+            while i < end_idx
+              w.write_message(2, 2) do
+                encode_span_fast(w, spans_ptr + i, scratch)
+              end
+              i += 1
+            end
+            schema_url = first_ptr.value.schema_url
+            w.write_string_field(3, schema_url) unless schema_url.empty?
+          end
+
+          schema_url = first_ptr.value.schema_url
+          w.write_string_field(3, schema_url) unless schema_url.empty?
+        end
+      end
+
+      private def encode_resource_spans_indices(
+        w : Querious::Flight::Protobuf::FastWriterRef,
+        service_name : String,
+        spans_ptr : Pointer(OtelSpan),
+        indices : Array(Int32),
+        scratch : TraceEncodeScratch,
+      ) : Nil
+        first_ptr = spans_ptr + indices[0]
+        res_reserve = indices.size >= 64 ? 3 : 2
+
+        w.write_message(1, res_reserve) do
+          encode_resource_fast(w, service_name, first_ptr.value.resource_attributes_json, scratch)
+
+          w.write_message(2, res_reserve) do
+            encode_scope_fast(w, first_ptr.value.scope_name, first_ptr.value.scope_version, first_ptr.value.scope_attributes_json, scratch)
+            indices.each do |idx|
+              w.write_message(2, 2) do
+                encode_span_fast(w, spans_ptr + idx, scratch)
+              end
+            end
+            schema_url = first_ptr.value.schema_url
+            w.write_string_field(3, schema_url) unless schema_url.empty?
+          end
+
+          schema_url = first_ptr.value.schema_url
+          w.write_string_field(3, schema_url) unless schema_url.empty?
+        end
+      end
+
+      private def encode_resource_fast(
+        w : Querious::Flight::Protobuf::FastWriterRef,
+        service_name : String,
+        resource_attrs_json : String,
+        scratch : TraceEncodeScratch,
+      ) : Nil
+        w.write_message_if_nonempty(1, 1) do
+          has_svc = encode_json_attributes_fast(w, 1, resource_attrs_json, scratch.unescape_buf, check_service_name: true)
+          if !has_svc && !service_name.empty?
+            write_kv_string_fast(w, 1, SERVICE_NAME_BYTES.to_unsafe, SERVICE_NAME_BYTES.size, service_name.to_unsafe, service_name.bytesize)
+          end
+        end
+      end
+
+      private def encode_scope_fast(
+        w : Querious::Flight::Protobuf::FastWriterRef,
+        name : String,
+        version : String,
+        attrs_json : String,
+        scratch : TraceEncodeScratch,
+      ) : Nil
+        return if name.empty? && version.empty? && (attrs_json.empty? || attrs_json == "{}")
+        w.write_message_if_nonempty(1, 1) do
+          w.write_string_field(1, name) unless name.empty?
+          w.write_string_field(2, version) unless version.empty?
+          encode_json_attributes_fast(w, 3, attrs_json, scratch.unescape_buf)
+        end
+      end
+
+      @[AlwaysInline]
+      private def encode_span_fast(
+        w : Querious::Flight::Protobuf::FastWriterRef,
+        sp : Pointer(OtelSpan),
+        scratch : TraceEncodeScratch,
+      ) : Nil
+        trace_id = sp.value.trace_id
+        write_hex_bytes_field(w, 1, trace_id) unless trace_id.empty?
+
+        span_id = sp.value.span_id
+        write_hex_bytes_field(w, 2, span_id) unless span_id.empty?
+
+        trace_state = sp.value.trace_state
+        w.write_string_field(3, trace_state) unless trace_state.empty?
+
+        parent_span_id = sp.value.parent_span_id
+        write_hex_bytes_field(w, 4, parent_span_id) unless parent_span_id.empty?
+
+        name = sp.value.name
+        w.write_string_field(5, name) unless name.empty?
+
+        kind = sp.value.kind
+        w.write_int32_field(6, kind) if kind != 0
+
+        start_ns = sp.value.start_time_unix_nano
+        w.write_fixed64_field(7, start_ns) if start_ns != 0_i64
+
+        end_ns = sp.value.end_time_unix_nano
+        w.write_fixed64_field(8, end_ns) if end_ns != 0_i64
+
+        attrs_json = sp.value.attributes_json
+        encode_span_attributes_cached(w, 9, attrs_json, scratch)
+
+        dropped_attrs = sp.value.dropped_attributes_count
+        w.write_uint32_field(10, dropped_attrs) if dropped_attrs > 0_u32
+
+        events = sp.value.events
+        unless events.empty?
+          events.each do |ev|
+            w.write_message(11, 1) do
+              w.write_fixed64_field(1, ev.time_unix_nano) if ev.time_unix_nano != 0_i64
+              w.write_string_field(2, ev.name) unless ev.name.empty?
+              encode_json_attributes_fast(w, 3, ev.attributes_json, scratch.unescape_buf)
+              w.write_uint32_field(4, ev.dropped_attributes_count) if ev.dropped_attributes_count > 0_u32
+            end
+          end
+        end
+
+        dropped_events = sp.value.dropped_events_count
+        w.write_uint32_field(12, dropped_events) if dropped_events > 0_u32
+
+        links = sp.value.links
+        unless links.empty?
+          links.each do |lk|
+            w.write_message(13, 1) do
+              write_hex_bytes_field(w, 1, lk.trace_id) unless lk.trace_id.empty?
+              write_hex_bytes_field(w, 2, lk.span_id) unless lk.span_id.empty?
+              w.write_string_field(3, lk.trace_state) unless lk.trace_state.empty?
+              encode_json_attributes_fast(w, 4, lk.attributes_json, scratch.unescape_buf)
+              w.write_uint32_field(5, lk.dropped_attributes_count) if lk.dropped_attributes_count > 0_u32
+              w.write_fixed32_field(6, lk.flags) if lk.flags > 0_u32
+            end
+          end
+        end
+
+        dropped_links = sp.value.dropped_links_count
+        w.write_uint32_field(14, dropped_links) if dropped_links > 0_u32
+
+        status_code = sp.value.status_code
+        status_msg = sp.value.status_message
+        if status_code != 0 || !status_msg.empty?
+          w.write_message(15, 1) do
+            w.write_string_field(2, status_msg) unless status_msg.empty?
+            w.write_int32_field(3, status_code) if status_code != 0
+          end
+        end
+
+        flags = sp.value.flags
+        w.write_fixed32_field(16, flags) if flags > 0_u32
+      end
+
+      @[AlwaysInline]
+      private def write_hex_bytes_field(
+        w : Querious::Flight::Protobuf::FastWriterRef,
+        field_num : Int32,
+        hex : String,
+      ) : Nil
+        n = hex.bytesize
+        return if n == 0
+        if (n & 1) == 0
+          out_len = n >> 1
+          saved = w.len
+          w.ensure_capacity(saved + 12 + out_len)
+          if field_num < 16 && out_len < 128
+            dst_hdr = w.ptr + saved
+            dst_hdr[0] = ((field_num << 3) | Querious::Flight::Protobuf::WIRE_LEN).to_u8
+            dst_hdr[1] = out_len.to_u8
+            dst = dst_hdr + 2
+            src = hex.to_unsafe
+            lut = HEX_NIBBLE_LUT.to_unsafe
+            bad = 0_u8
+            i = 0
+            while i < out_len
+              hi = lut[src[i << 1]]
+              lo = lut[src[(i << 1) | 1]]
+              bad |= hi | lo
+              dst[i] = (hi << 4) | lo
+              i += 1
+            end
+            if bad < 16_u8
+              w.advance(2 + out_len)
+              return
+            end
+            w.write_bytes_ptr_field(field_num, src, n)
+            return
+          end
+          w.write_tag(field_num, Querious::Flight::Protobuf::WIRE_LEN)
+          w.write_varint(out_len.to_u64)
+          dst = w.reserve_tail(out_len)
+          src = hex.to_unsafe
+          lut = HEX_NIBBLE_LUT.to_unsafe
+          i = 0
+          while i < out_len
+            hi = lut[src[i << 1]]
+            lo = lut[src[(i << 1) | 1]]
+            if (hi | lo) >= 16_u8
+              w.rewind(saved)
+              w.write_bytes_ptr_field(field_num, src, n)
+              return
+            end
+            dst[i] = (hi << 4) | lo
+            i += 1
+          end
+          w.advance(out_len)
+        else
+          w.write_bytes_ptr_field(field_num, hex.to_unsafe, n)
+        end
+      end
+
+      @[AlwaysInline]
+      private def encode_span_attributes_cached(
+        w : Querious::Flight::Protobuf::FastWriterRef,
+        field_num : Int32,
+        attrs_json : String,
+        scratch : TraceEncodeScratch,
+      ) : Nil
+        len = attrs_json.bytesize
+        return if len == 0 || (len == 2 && attrs_json.to_unsafe[0] == '{'.ord.to_u8 && attrs_json.to_unsafe[1] == '}'.ord.to_u8)
+
+        slot = scratch.attr_cache_slot(attrs_json)
+        if cached_key = scratch.attr_cache_keys[slot]
+          if cached_key.same?(attrs_json) ||
+             (cached_key.bytesize == len && LibC.memcmp(cached_key.to_unsafe.as(Void*), attrs_json.to_unsafe.as(Void*), len.to_u64) == 0)
+            off = scratch.attr_cache_offs[slot]
+            clen = scratch.attr_cache_lens[slot]
+            w.write_raw_ptr(scratch.attr_arena.to_slice.to_unsafe + off, clen) if clen > 0
+            return
+          end
+        end
+
+        before = w.len
+        encode_json_attributes_fast(w, field_num, attrs_json, scratch.unescape_buf)
+        enc_len = w.len - before
+        if enc_len > 0 && enc_len <= TraceEncodeScratch::MAX_CACHED_ATTR_LEN &&
+           scratch.attr_arena.size + enc_len <= TraceEncodeScratch::MAX_ATTR_ARENA_BYTES
+          off = scratch.attr_arena.size
+          scratch.attr_arena.write(Bytes.new(w.ptr + before, enc_len))
+          scratch.attr_cache_keys[slot] = attrs_json
+          scratch.attr_cache_offs[slot] = off
+          scratch.attr_cache_lens[slot] = enc_len
+        end
+      end
+
+      @[AlwaysInline]
+      private def write_kv_string_fast(
+        w : Querious::Flight::Protobuf::FastWriterRef,
+        field_num : Int32,
+        k_ptr : Pointer(UInt8),
+        k_len : Int32,
+        v_ptr : Pointer(UInt8),
+        v_len : Int32,
+      ) : Nil
+        v_vsz = Querious::Flight::Protobuf.varint_size(v_len.to_u64)
+        any_len = 1 + v_vsz + v_len
+        any_vsz = Querious::Flight::Protobuf.varint_size(any_len.to_u64)
+        k_total = k_len > 0 ? (1 + Querious::Flight::Protobuf.varint_size(k_len.to_u64) + k_len) : 0
+        kv_len = k_total + 1 + any_vsz + any_len
+
+        w.ensure_capacity(w.len + 15 + kv_len)
+        w.write_tag(field_num, Querious::Flight::Protobuf::WIRE_LEN)
+        w.write_varint(kv_len.to_u64)
+        if k_len > 0
+          w.write_byte(0x0A_u8) # field 1, WIRE_LEN
+          w.write_varint(k_len.to_u64)
+          w.write_raw_ptr(k_ptr, k_len)
+        end
+        w.write_byte(0x12_u8) # field 2, WIRE_LEN
+        w.write_varint(any_len.to_u64)
+        w.write_byte(0x0A_u8) # AnyValue field 1 (string_value), WIRE_LEN
+        w.write_varint(v_len.to_u64)
+        w.write_raw_ptr(v_ptr, v_len) if v_len > 0
+      end
+
+      @[AlwaysInline]
+      private def skip_json_ws(ptr : Pointer(UInt8), len : Int32, pos : Int32) : Int32
+        while pos < len
+          b = ptr[pos]
+          break unless b == 0x20_u8 || b == 0x09_u8 || b == 0x0A_u8 || b == 0x0D_u8
+          pos += 1
+        end
+        pos
+      end
+
+      @[AlwaysInline]
+      private def scan_json_string(
+        ptr : Pointer(UInt8),
+        len : Int32,
+        pos : Int32,
+        unescape_buf : NativeByteBuffer,
+      ) : {Pointer(UInt8), Int32, Int32, Bool}
+        return {Pointer(UInt8).null, 0, pos, false} if pos >= len || ptr[pos] != '"'.ord.to_u8
+        pos += 1
+        start = pos
+        while pos < len
+          b = ptr[pos]
+          if b == '"'.ord.to_u8
+            return {ptr + start, pos - start, pos + 1, true}
+          elsif b == '\\'.ord.to_u8
+            return scan_json_string_escaped(ptr, len, start, pos, unescape_buf)
+          elsif b < 0x20_u8
+            return {Pointer(UInt8).null, 0, pos, false}
+          end
+          pos += 1
+        end
+        {Pointer(UInt8).null, 0, pos, false}
+      end
+
+      @[NoInline]
+      private def scan_json_string_escaped(
+        ptr : Pointer(UInt8),
+        len : Int32,
+        start : Int32,
+        esc_pos : Int32,
+        unescape_buf : NativeByteBuffer,
+      ) : {Pointer(UInt8), Int32, Int32, Bool}
+        unescape_buf.clear
+        unescape_buf.write(Bytes.new(ptr + start, esc_pos - start)) if esc_pos > start
+        pos = esc_pos
+        while pos < len
+          b = ptr[pos]
+          if b == '"'.ord.to_u8
+            sl = unescape_buf.to_slice
+            return {sl.to_unsafe, sl.size, pos + 1, true}
+          elsif b == '\\'.ord.to_u8
+            pos += 1
+            return {Pointer(UInt8).null, 0, pos, false} if pos >= len
+            esc = ptr[pos]
+            pos += 1
+            case esc
+            when '"'.ord.to_u8, '\\'.ord.to_u8, '/'.ord.to_u8
+              unescape_buf.write_byte(esc)
+            when 'b'.ord.to_u8 then unescape_buf.write_byte(0x08_u8)
+            when 'f'.ord.to_u8 then unescape_buf.write_byte(0x0C_u8)
+            when 'n'.ord.to_u8 then unescape_buf.write_byte(0x0A_u8)
+            when 'r'.ord.to_u8 then unescape_buf.write_byte(0x0D_u8)
+            when 't'.ord.to_u8 then unescape_buf.write_byte(0x09_u8)
+            when 'u'.ord.to_u8
+              return {Pointer(UInt8).null, 0, pos, false} if pos + 4 > len
+              cp = parse_hex4(ptr + pos)
+              return {Pointer(UInt8).null, 0, pos, false} if cp < 0
+              pos += 4
+              if cp >= 0xD800 && cp <= 0xDBFF
+                if pos + 6 <= len && ptr[pos] == '\\'.ord.to_u8 && ptr[pos + 1] == 'u'.ord.to_u8
+                  low = parse_hex4(ptr + pos + 2)
+                  return {Pointer(UInt8).null, 0, pos, false} if low < 0xDC00 || low > 0xDFFF
+                  pos += 6
+                  cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00)
+                else
+                  return {Pointer(UInt8).null, 0, pos, false}
+                end
+              elsif cp >= 0xDC00 && cp <= 0xDFFF
+                return {Pointer(UInt8).null, 0, pos, false}
+              end
+              append_utf8_codepoint(cp, unescape_buf)
+            else
+              return {Pointer(UInt8).null, 0, pos, false}
+            end
+          elsif b < 0x20_u8
+            return {Pointer(UInt8).null, 0, pos, false}
+          else
+            unescape_buf.write_byte(b)
+            pos += 1
+          end
+        end
+        {Pointer(UInt8).null, 0, pos, false}
+      end
+
+      @[AlwaysInline]
+      private def parse_hex4(ptr : Pointer(UInt8)) : Int32
+        lut = HEX_NIBBLE_LUT.to_unsafe
+        h0 = lut[ptr[0]]
+        h1 = lut[ptr[1]]
+        h2 = lut[ptr[2]]
+        h3 = lut[ptr[3]]
+        return -1 if (h0 | h1 | h2 | h3) >= 16_u8
+        (h0.to_i32 << 12) | (h1.to_i32 << 8) | (h2.to_i32 << 4) | h3.to_i32
+      end
+
+      @[AlwaysInline]
+      private def append_utf8_codepoint(cp : Int32, buf : NativeByteBuffer) : Nil
+        if cp < 0x80
+          buf.write_byte(cp.to_u8)
+        elsif cp < 0x800
+          buf.write_byte((0xC0 | (cp >> 6)).to_u8)
+          buf.write_byte((0x80 | (cp & 0x3F)).to_u8)
+        elsif cp < 0x10000
+          buf.write_byte((0xE0 | (cp >> 12)).to_u8)
+          buf.write_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8)
+          buf.write_byte((0x80 | (cp & 0x3F)).to_u8)
+        else
+          buf.write_byte((0xF0 | (cp >> 18)).to_u8)
+          buf.write_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8)
+          buf.write_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8)
+          buf.write_byte((0x80 | (cp & 0x3F)).to_u8)
+        end
+      end
+
+      # Zero-allocation streaming JSON object -> OTLP `repeated KeyValue` protobuf encoder.
+      # Returns `true` if `check_service_name` is set and a `"service.name"` key was encoded.
+      private def encode_json_attributes_fast(
+        w : Querious::Flight::Protobuf::FastWriterRef,
+        field_num : Int32,
+        attributes_json : String,
+        unescape_buf : NativeByteBuffer,
+        check_service_name : Bool = false,
+      ) : Bool
+        len = attributes_json.bytesize
+        return false if len == 0
+        ptr = attributes_json.to_unsafe
+        return false if len == 2 && ptr[0] == '{'.ord.to_u8 && ptr[1] == '}'.ord.to_u8
+
+        saved = w.len
+        pos = skip_json_ws(ptr, len, 0)
+        return false if pos >= len || ptr[pos] != '{'.ord.to_u8
+        pos = skip_json_ws(ptr, len, pos + 1)
+        if pos < len && ptr[pos] == '}'.ord.to_u8
+          return false
+        end
+
+        has_svc = false
+        loop do
+          k_ptr, k_len, pos, ok = scan_json_string(ptr, len, pos, unescape_buf)
+          unless ok
+            w.rewind(saved)
+            return false
+          end
+
+          if check_service_name && !has_svc && k_len == SERVICE_NAME_BYTES.size &&
+             LibC.memcmp(k_ptr.as(Void*), SERVICE_NAME_BYTES.to_unsafe.as(Void*), SERVICE_NAME_BYTES.size.to_u64) == 0
+            has_svc = true
+          end
+
+          pos = skip_json_ws(ptr, len, pos)
+          if pos >= len || ptr[pos] != ':'.ord.to_u8
+            w.rewind(saved)
+            return false
+          end
+          pos = skip_json_ws(ptr, len, pos + 1)
+          if pos >= len
+            w.rewind(saved)
+            return false
+          end
+
+          pos, ok = encode_json_kv_entry_fast(w, field_num, k_ptr, k_len, ptr, len, pos, unescape_buf, 0)
+          unless ok
+            w.rewind(saved)
+            return false
+          end
+
+          pos = skip_json_ws(ptr, len, pos)
+          if pos >= len
+            w.rewind(saved)
+            return false
+          end
+          sep = ptr[pos]
+          if sep == ','.ord.to_u8
+            pos = skip_json_ws(ptr, len, pos + 1)
+          elsif sep == '}'.ord.to_u8
+            pos = skip_json_ws(ptr, len, pos + 1)
+            if pos != len
+              w.rewind(saved)
+              return false
+            end
+            break
+          else
+            w.rewind(saved)
+            return false
+          end
+        end
+
+        has_svc
+      end
+
+      @[AlwaysInline]
+      private def encode_json_kv_entry_fast(
+        w : Querious::Flight::Protobuf::FastWriterRef,
+        field_num : Int32,
+        k_ptr : Pointer(UInt8),
+        k_len : Int32,
+        ptr : Pointer(UInt8),
+        len : Int32,
+        pos : Int32,
+        unescape_buf : NativeByteBuffer,
+        depth : Int32,
+      ) : {Int32, Bool}
+        # Fast inline path when value is a plain unescaped string (no unescape_buf aliasing with k_ptr!)
+        vb = ptr[pos]
+        if vb == '"'.ord.to_u8 && k_ptr != unescape_buf.to_slice.to_unsafe
+          v_ptr, v_len, next_pos, ok = scan_json_string(ptr, len, pos, unescape_buf)
+          return {next_pos, false} unless ok
+          write_kv_string_fast(w, field_num, k_ptr, k_len, v_ptr, v_len)
+          return {next_pos, true}
+        end
+
+        ok = true
+        next_pos = pos
+        w.write_message(field_num, 1) do
+          w.write_bytes_ptr_field(1, k_ptr, k_len) if k_len > 0
+          next_pos, ok = encode_json_any_value_fast(w, 2, ptr, len, pos, unescape_buf, depth)
+        end
+        {next_pos, ok}
+      end
+
+      private def encode_json_any_value_fast(
+        w : Querious::Flight::Protobuf::FastWriterRef,
+        field_num : Int32,
+        ptr : Pointer(UInt8),
+        len : Int32,
+        pos : Int32,
+        unescape_buf : NativeByteBuffer,
+        depth : Int32,
+      ) : {Int32, Bool}
+        return {pos, false} if pos >= len || depth > 64
+        b = ptr[pos]
+
+        case b
+        when '"'.ord.to_u8
+          v_ptr, v_len, next_pos, ok = scan_json_string(ptr, len, pos, unescape_buf)
+          return {next_pos, false} unless ok
+          v_vsz = Querious::Flight::Protobuf.varint_size(v_len.to_u64)
+          any_len = 1 + v_vsz + v_len
+          w.ensure_capacity(w.len + 15 + any_len)
+          w.write_tag(field_num, Querious::Flight::Protobuf::WIRE_LEN)
+          w.write_varint(any_len.to_u64)
+          w.write_byte(0x0A_u8) # field 1 (string_value), WIRE_LEN
+          w.write_varint(v_len.to_u64)
+          w.write_raw_ptr(v_ptr, v_len) if v_len > 0
+          {next_pos, true}
+        when 't'.ord.to_u8
+          if pos + 4 <= len && ptr[pos + 1] == 'r'.ord.to_u8 && ptr[pos + 2] == 'u'.ord.to_u8 && ptr[pos + 3] == 'e'.ord.to_u8
+            w.ensure_capacity(w.len + 8)
+            w.write_tag(field_num, Querious::Flight::Protobuf::WIRE_LEN)
+            w.write_byte(0x02_u8)
+            w.write_byte(0x10_u8) # field 2 (bool_value), WIRE_VARINT
+            w.write_byte(0x01_u8)
+            {pos + 4, true}
+          else
+            {pos, false}
+          end
+        when 'f'.ord.to_u8
+          if pos + 5 <= len && ptr[pos + 1] == 'a'.ord.to_u8 && ptr[pos + 2] == 'l'.ord.to_u8 &&
+             ptr[pos + 3] == 's'.ord.to_u8 && ptr[pos + 4] == 'e'.ord.to_u8
+            w.ensure_capacity(w.len + 8)
+            w.write_tag(field_num, Querious::Flight::Protobuf::WIRE_LEN)
+            w.write_byte(0x02_u8)
+            w.write_byte(0x10_u8) # field 2 (bool_value), WIRE_VARINT
+            w.write_byte(0x00_u8)
+            {pos + 5, true}
+          else
+            {pos, false}
+          end
+        when 'n'.ord.to_u8
+          if pos + 4 <= len && ptr[pos + 1] == 'u'.ord.to_u8 && ptr[pos + 2] == 'l'.ord.to_u8 && ptr[pos + 3] == 'l'.ord.to_u8
+            w.ensure_capacity(w.len + 8)
+            w.write_tag(field_num, Querious::Flight::Protobuf::WIRE_LEN)
+            w.write_byte(0x02_u8)
+            w.write_byte(0x0A_u8) # field 1 (string_value = ""), WIRE_LEN
+            w.write_byte(0x00_u8)
+            {pos + 4, true}
+          else
+            {pos, false}
+          end
+        when '['.ord.to_u8
+          ok = true
+          next_pos = skip_json_ws(ptr, len, pos + 1)
+          w.write_message(field_num, 1) do
+            w.write_message(5, 1) do
+              if next_pos < len && ptr[next_pos] == ']'.ord.to_u8
+                next_pos += 1
+              else
+                loop do
+                  next_pos, ok = encode_json_any_value_fast(w, 1, ptr, len, next_pos, unescape_buf, depth + 1)
+                  break unless ok
+                  next_pos = skip_json_ws(ptr, len, next_pos)
+                  if next_pos >= len
+                    ok = false
+                    break
+                  end
+                  sep = ptr[next_pos]
+                  if sep == ','.ord.to_u8
+                    next_pos = skip_json_ws(ptr, len, next_pos + 1)
+                  elsif sep == ']'.ord.to_u8
+                    next_pos += 1
+                    break
+                  else
+                    ok = false
+                    break
+                  end
+                end
+              end
+            end
+          end
+          {next_pos, ok}
+        when '{'.ord.to_u8
+          ok = true
+          next_pos = skip_json_ws(ptr, len, pos + 1)
+          w.write_message(field_num, 1) do
+            w.write_message(6, 1) do
+              if next_pos < len && ptr[next_pos] == '}'.ord.to_u8
+                next_pos += 1
+              else
+                loop do
+                  k_ptr, k_len, next_pos, ok = scan_json_string(ptr, len, next_pos, unescape_buf)
+                  break unless ok
+                  next_pos = skip_json_ws(ptr, len, next_pos)
+                  if next_pos >= len || ptr[next_pos] != ':'.ord.to_u8
+                    ok = false
+                    break
+                  end
+                  next_pos = skip_json_ws(ptr, len, next_pos + 1)
+                  if next_pos >= len
+                    ok = false
+                    break
+                  end
+                  next_pos, ok = encode_json_kv_entry_fast(w, 1, k_ptr, k_len, ptr, len, next_pos, unescape_buf, depth + 1)
+                  break unless ok
+                  next_pos = skip_json_ws(ptr, len, next_pos)
+                  if next_pos >= len
+                    ok = false
+                    break
+                  end
+                  sep = ptr[next_pos]
+                  if sep == ','.ord.to_u8
+                    next_pos = skip_json_ws(ptr, len, next_pos + 1)
+                  elsif sep == '}'.ord.to_u8
+                    next_pos += 1
+                    break
+                  else
+                    ok = false
+                    break
+                  end
+                end
+              end
+            end
+          end
+          {next_pos, ok}
+        else
+          # Number (integer or float)
+          start = pos
+          neg = false
+          if b == '-'.ord.to_u8
+            neg = true
+            pos += 1
+            return {pos, false} if pos >= len
+          end
+          d0 = ptr[pos]
+          return {pos, false} unless d0 >= '0'.ord.to_u8 && d0 <= '9'.ord.to_u8
+
+          val = (d0 - '0'.ord.to_u8).to_u64
+          pos += 1
+          overflow = false
+          while pos < len
+            db = ptr[pos]
+            break unless db >= '0'.ord.to_u8 && db <= '9'.ord.to_u8
+            d = (db - '0'.ord.to_u8).to_u64
+            if val > 1844674407370955161_u64 || (val == 1844674407370955161_u64 && d > 5_u64)
+              overflow = true
+            else
+              val = val * 10_u64 + d
+            end
+            pos += 1
+          end
+
+          is_float = false
+          if pos < len && ptr[pos] == '.'.ord.to_u8
+            is_float = true
+            pos += 1
+            return {pos, false} if pos >= len || ptr[pos] < '0'.ord.to_u8 || ptr[pos] > '9'.ord.to_u8
+            while pos < len && ptr[pos] >= '0'.ord.to_u8 && ptr[pos] <= '9'.ord.to_u8
+              pos += 1
+            end
+          end
+          if pos < len && (ptr[pos] == 'e'.ord.to_u8 || ptr[pos] == 'E'.ord.to_u8)
+            is_float = true
+            pos += 1
+            if pos < len && (ptr[pos] == '+'.ord.to_u8 || ptr[pos] == '-'.ord.to_u8)
+              pos += 1
+            end
+            return {pos, false} if pos >= len || ptr[pos] < '0'.ord.to_u8 || ptr[pos] > '9'.ord.to_u8
+            while pos < len && ptr[pos] >= '0'.ord.to_u8 && ptr[pos] <= '9'.ord.to_u8
+              pos += 1
+            end
+          end
+
+          if !is_float && !overflow && (neg ? val <= 9223372036854775808_u64 : val <= 9223372036854775807_u64)
+            u_val = neg ? (0_u64 &- val) : val
+            vsz = Querious::Flight::Protobuf.varint_size(u_val)
+            w.ensure_capacity(w.len + 16)
+            w.write_tag(field_num, Querious::Flight::Protobuf::WIRE_LEN)
+            w.write_byte((1 + vsz).to_u8)
+            w.write_byte(0x18_u8) # field 3 (int_value), WIRE_VARINT
+            w.write_varint(u_val)
+            {pos, true}
+          else
+            f = String.new(Bytes.new(ptr + start, pos - start)).to_f64?
+            return {pos, false} unless f
+            bits = f.unsafe_as(UInt64)
+            w.ensure_capacity(w.len + 16)
+            w.write_tag(field_num, Querious::Flight::Protobuf::WIRE_LEN)
+            w.write_byte(0x09_u8)
+            w.write_byte(0x21_u8) # field 4 (double_value), WIRE_FIXED64
+            dst = w.reserve_tail(8)
+            Intrinsics.memcpy(dst.as(Void*), pointerof(bits).as(Void*), 8_u64, false)
+            w.advance(8)
+            {pos, true}
+          end
+        end
+      end
 
       private def encode_resource_spans(service_name : String, spans : Array(OtelSpan)) : Bytes
         w = WireWriter.new
