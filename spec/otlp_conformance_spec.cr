@@ -423,5 +423,70 @@ describe "OpenTelemetry 4-Signal Conformance (querious-otel)" do
         end
       end
     end
+
+    it "decodes OTLP v1development profiles in opentelemetry-proto 0.31 stack_table wire format" do
+      # Build a v0.31 ExportProfilesServiceRequest with dictionary.stack_table (field 7),
+      # Sample.stack_index (field 1), Sample.values (field 2), Sample.timestamps_unix_nano (fixed64 field 5),
+      # Profile.time_unix_nano (fixed64 field 3), and Profile.profile_id (bytes field 8).
+      w = Querious::Otel::WireWriter.new
+      rpw = Querious::Otel::WireWriter.new
+      rw = Querious::Otel::WireWriter.new
+      rw.write_message_field(1, Querious::Otel::OtlpProto.encode_key_value("service.name", JSON::Any.new("v031-svc")))
+      rpw.write_message_field(1, rw.to_slice)
+
+      spw = Querious::Otel::WireWriter.new
+      pw = Querious::Otel::WireWriter.new
+      vtw = Querious::Otel::WireWriter.new
+      vtw.write_varint_field(1, 1) # "cpu"
+      vtw.write_varint_field(2, 2) # "nanoseconds"
+      pw.write_message_field(1, vtw.to_slice)
+
+      sw = Querious::Otel::WireWriter.new
+      sw.write_varint_field(1, 1) # stack_index = 1
+      sw.write_packed_int64_field(2, [777_000_i64])
+      sw.write_packed_fixed64_field(5, [1_700_000_099_000_000_000_u64])
+      pw.write_message_field(2, sw.to_slice)
+      pw.write_fixed64_field(3, 1_700_000_090_000_000_000_u64)
+      pw.write_varint_field(4, 5_000_000_000_u64)
+      pw.write_bytes_field(8, Querious::Otel::OtlpProto.hex_to_bytes("11223344556677889900aabbccddeeff"))
+      spw.write_message_field(2, pw.to_slice)
+      rpw.write_message_field(2, spw.to_slice)
+      w.write_message_field(1, rpw.to_slice)
+
+      dw = Querious::Otel::WireWriter.new
+      dw.write_message_field(1, Bytes.empty) # mapping_table[0]
+      dw.write_message_field(2, Bytes.empty) # location_table[0]
+      [1, 2].each do |fi|
+        lw = Querious::Otel::WireWriter.new
+        lnw = Querious::Otel::WireWriter.new
+        lnw.write_varint_field(1, fi)
+        lw.write_message_field(3, lnw.to_slice)
+        dw.write_message_field(2, lw.to_slice)
+      end
+      dw.write_message_field(3, Bytes.empty) # function_table[0]
+      [3, 4].each do |si|
+        fw = Querious::Otel::WireWriter.new
+        fw.write_varint_field(1, si)
+        dw.write_message_field(3, fw.to_slice)
+      end
+      dw.write_message_field(4, Bytes.empty) # link_table[0]
+      ["", "cpu", "nanoseconds", "leaf_fn", "root_fn"].each { |s| dw.write_string_field_always(5, s) }
+      dw.write_message_field(7, Bytes.empty) # stack_table[0]
+      stw = Querious::Otel::WireWriter.new
+      stw.write_packed_int32_field(1, [1, 2])
+      dw.write_message_field(7, stw.to_slice)
+      w.write_message_field(2, dw.to_slice)
+
+      dec = Querious::Otel::ProfilesCodec.decode_otlp_profiles(w.to_slice, tenant_id: "v031-tenant")
+      dec.size.should eq(1)
+      dec[0].service_name.should eq("v031-svc")
+      dec[0].profile_id.should eq("11223344556677889900aabbccddeeff")
+      dec[0].sample_type.should eq("cpu/nanoseconds")
+      dec[0].value.should eq(777_000_i64)
+      dec[0].time_unix_nano.should eq(1_700_000_099_000_000_000_i64)
+      dec[0].duration_nano.should eq(5_000_000_000_i64)
+      dec[0].stack_trace.should eq("leaf_fn;root_fn")
+      dec[0].tenant_id.should eq("v031-tenant")
+    end
   end
 end

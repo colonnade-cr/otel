@@ -101,6 +101,7 @@ module Querious
       getter link_table : Array(ProfileLink)
       getter string_table : Array(String)
       getter attribute_table : Array({String, JSON::Any})
+      getter stack_table : Array(Array(Int32))
 
       def initialize(
         @mapping_table = [] of ProfileMapping,
@@ -109,6 +110,7 @@ module Querious
         @link_table = [] of ProfileLink,
         @string_table = [] of String,
         @attribute_table = [] of {String, JSON::Any},
+        @stack_table = [] of Array(Int32),
       )
       end
 
@@ -716,6 +718,7 @@ module Querious
         links = [] of ProfileLink
         strings = [] of String
         attrs = [] of {String, JSON::Any}
+        stacks = [] of Array(Int32)
 
         r = WireReader.new(bytes)
         r.each_field do |fn, wt|
@@ -803,6 +806,17 @@ module Querious
             strings << r.read_string
           when 6 # attribute_table
             attrs << OtlpProto.decode_key_value(r.read_bytes)
+          when 7 # stack_table (opentelemetry-proto 0.31+)
+            slocs = [] of Int32
+            str = WireReader.new(r.read_bytes)
+            str.each_field do |sfn, swt|
+              if sfn == 1
+                swt == Querious::Flight::Protobuf::WIRE_LEN ? str.read_packed_int32s(slocs) : (slocs << str.read_int32)
+              else
+                str.skip(swt)
+              end
+            end
+            stacks << slocs
           else
             r.skip(wt)
           end
@@ -812,7 +826,7 @@ module Querious
         mappings = mappings_raw.map { |(ms, ml, fo, fi, ai)| ProfileMapping.new(ms, ml, fo, str_at.call(fi), ai) }
         functions = functions_raw.map { |(ni, si, fi, sl)| ProfileFunction.new(str_at.call(ni), str_at.call(si), str_at.call(fi), sl) }
 
-        ProfilesDictionary.new(mappings, locations, functions, links, strings, attrs)
+        ProfilesDictionary.new(mappings, locations, functions, links, strings, attrs, stacks)
       end
 
       private def decode_resource_profiles(
@@ -864,18 +878,52 @@ module Querious
         profile_id = ""
         prof_attr_indices = [] of Int32
 
+        has_stack_table = !dict.stack_table.empty?
+        saw_v031_time = false
+
         r = WireReader.new(bytes)
         r.each_field do |fn, wt|
           case fn
           when 1 then sample_types << decode_value_type(r.read_bytes, dict)
           when 2 then sample_blobs << r.read_bytes
           when 3
-            wt == Querious::Flight::Protobuf::WIRE_LEN ? r.read_packed_int32s(loc_indices) : (loc_indices << r.read_int32)
-          when  4 then time_ns = (wt == Querious::Flight::Protobuf::WIRE_FIXED64) ? r.read_fixed64.to_i64! : r.read_int64
-          when  5 then duration_ns = r.read_int64
-          when  6 then period_type = decode_value_type(r.read_bytes, dict).label
-          when  7 then period = r.read_int64
-          when 10 then profile_id = r.read_bytes.hexstring
+            if wt == Querious::Flight::Protobuf::WIRE_FIXED64
+              time_ns = r.read_fixed64.to_i64!
+              saw_v031_time = true
+            else
+              wt == Querious::Flight::Protobuf::WIRE_LEN ? r.read_packed_int32s(loc_indices) : (loc_indices << r.read_int32)
+            end
+          when 4
+            if has_stack_table || saw_v031_time
+              duration_ns = r.read_int64
+            else
+              time_ns = (wt == Querious::Flight::Protobuf::WIRE_FIXED64) ? r.read_fixed64.to_i64! : r.read_int64
+            end
+          when 5
+            if wt == Querious::Flight::Protobuf::WIRE_LEN
+              period_type = decode_value_type(r.read_bytes, dict).label
+            else
+              duration_ns = r.read_int64
+            end
+          when 6
+            if wt == Querious::Flight::Protobuf::WIRE_LEN
+              period_type = decode_value_type(r.read_bytes, dict).label
+            else
+              period = r.read_int64
+            end
+          when 7 then period = r.read_int64
+          when 8
+            if (has_stack_table || saw_v031_time) && wt == Querious::Flight::Protobuf::WIRE_LEN
+              profile_id = r.read_bytes.hexstring
+            else
+              r.skip(wt)
+            end
+          when 10
+            if !(has_stack_table || saw_v031_time) && wt == Querious::Flight::Protobuf::WIRE_LEN
+              profile_id = r.read_bytes.hexstring
+            else
+              r.skip(wt)
+            end
           when 14
             wt == Querious::Flight::Protobuf::WIRE_LEN ? r.read_packed_int32s(prof_attr_indices) : (prof_attr_indices << r.read_int32)
           else
@@ -890,6 +938,7 @@ module Querious
         sample_blobs.each do |sb|
           loc_start = 0
           loc_len = 0
+          stack_index = 0
           direct_locs = [] of Int32
           values = [] of Int64
           attr_indices = [] of Int32
@@ -897,44 +946,79 @@ module Querious
           timestamps = [] of Int64
 
           sr = WireReader.new(sb)
-          sr.each_field do |sfn, swt|
-            case sfn
-            when 1
-              if swt == Querious::Flight::Protobuf::WIRE_LEN
-                sr.read_packed_int32s(direct_locs)
+          if has_stack_table
+            sr.each_field do |sfn, swt|
+              case sfn
+              when 1 then stack_index = sr.read_int32
+              when 2
+                if swt == Querious::Flight::Protobuf::WIRE_LEN
+                  sr.read_packed_int64s(values)
+                else
+                  values << sr.read_int64
+                end
+              when 3
+                if swt == Querious::Flight::Protobuf::WIRE_LEN
+                  sr.read_packed_int32s(attr_indices)
+                else
+                  attr_indices << sr.read_int32
+                end
+              when 4 then link_index = sr.read_int32
+              when 5
+                if swt == Querious::Flight::Protobuf::WIRE_LEN
+                  tmp_ts = [] of UInt64
+                  sr.read_packed_fixed64s(tmp_ts)
+                  tmp_ts.each { |t| timestamps << t.to_i64! }
+                elsif swt == Querious::Flight::Protobuf::WIRE_FIXED64
+                  timestamps << sr.read_fixed64.to_i64!
+                else
+                  timestamps << sr.read_int64
+                end
               else
-                v = sr.read_int32
-                loc_start = v
-                direct_locs << v
+                sr.skip(swt)
               end
-            when 2 then loc_len = sr.read_int32
-            when 3
-              if swt == Querious::Flight::Protobuf::WIRE_LEN
-                sr.read_packed_int64s(values)
+            end
+          else
+            sr.each_field do |sfn, swt|
+              case sfn
+              when 1
+                if swt == Querious::Flight::Protobuf::WIRE_LEN
+                  sr.read_packed_int32s(direct_locs)
+                else
+                  v = sr.read_int32
+                  loc_start = v
+                  direct_locs << v
+                end
+              when 2 then loc_len = sr.read_int32
+              when 3
+                if swt == Querious::Flight::Protobuf::WIRE_LEN
+                  sr.read_packed_int64s(values)
+                else
+                  values << sr.read_int64
+                end
+              when 4
+                if swt == Querious::Flight::Protobuf::WIRE_LEN
+                  sr.read_packed_int32s(attr_indices)
+                else
+                  attr_indices << sr.read_int32
+                end
+              when 5 then link_index = sr.read_int32
+              when 6
+                if swt == Querious::Flight::Protobuf::WIRE_LEN
+                  sr.read_packed_int64s(timestamps)
+                elsif swt == Querious::Flight::Protobuf::WIRE_FIXED64
+                  timestamps << sr.read_fixed64.to_i64!
+                else
+                  timestamps << sr.read_int64
+                end
               else
-                values << sr.read_int64
+                sr.skip(swt)
               end
-            when 4
-              if swt == Querious::Flight::Protobuf::WIRE_LEN
-                sr.read_packed_int32s(attr_indices)
-              else
-                attr_indices << sr.read_int32
-              end
-            when 5 then link_index = sr.read_int32
-            when 6
-              if swt == Querious::Flight::Protobuf::WIRE_LEN
-                sr.read_packed_int64s(timestamps)
-              elsif swt == Querious::Flight::Protobuf::WIRE_FIXED64
-                timestamps << sr.read_fixed64.to_i64!
-              else
-                timestamps << sr.read_int64
-              end
-            else
-              sr.skip(swt)
             end
           end
 
-          resolved_locs = if loc_len > 0 && !loc_indices.empty?
+          resolved_locs = if has_stack_table
+                            (stack_index >= 0 && stack_index < dict.stack_table.size) ? dict.stack_table[stack_index] : [] of Int32
+                          elsif loc_len > 0 && !loc_indices.empty?
                             slice_end = Math.min(loc_start + loc_len, loc_indices.size)
                             loc_start < slice_end ? loc_indices[loc_start...slice_end] : [] of Int32
                           elsif !direct_locs.empty? && direct_locs.size > 1
