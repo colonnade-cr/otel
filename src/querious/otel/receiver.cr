@@ -34,7 +34,7 @@ module Querious
       getter hub : OtelIngestHub
       getter host : String
       getter registry : Metrics::QueryRegistry?
-      getter pool : Columnar::MemoryPool?
+      getter pool : Arrow::MemoryPool?
       getter auth_provider : Security::AuthProvider?
       getter quota_enforcer : Security::QuotaEnforcer?
       getter usage_meter : Security::UsageMeter?
@@ -56,7 +56,7 @@ module Querious
         @host : String = "127.0.0.1",
         port : Int32 = 0,
         @registry : Metrics::QueryRegistry? = nil,
-        @pool : Columnar::MemoryPool? = nil,
+        @pool : Arrow::MemoryPool? = nil,
         @auth_provider : Security::AuthProvider? = nil,
         @quota_enforcer : Security::QuotaEnforcer? = nil,
         @usage_meter : Security::UsageMeter? = nil,
@@ -298,7 +298,7 @@ module Querious
                 res.headers["Retry-After"] = ex.retry_after_seconds.to_s
                 write_rpc_error(res, HTTP::Status::TOO_MANY_REQUESTS, RpcStatus::CODE_RESOURCE_EXHAUSTED, ex.message || "Quota exceeded", is_json)
                 handled_error = true
-              rescue ex : JSON::ParseException | Querious::Error
+              rescue ex : JSON::ParseException | Querious::Error | ::Protobuf::Error | ::OTLP::Error
                 write_rpc_error(res, HTTP::Status::BAD_REQUEST, RpcStatus::CODE_INVALID_ARGUMENT, "Invalid OTLP payload: #{ex.message}", is_json)
                 handled_error = true
               end
@@ -382,7 +382,7 @@ module Querious
           res.content_type = "text/plain"
           res.print(ex.message || "Quota exceeded")
           return
-        rescue ex : Querious::Error
+        rescue ex : Querious::Error | ::Protobuf::Error | ::OTLP::Error
           res.status = HTTP::Status::BAD_REQUEST
           res.content_type = "text/plain"
           res.print("Invalid Remote-Write payload: #{ex.message}")

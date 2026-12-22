@@ -2,6 +2,7 @@ require "base64"
 require "http/client"
 require "json"
 require "uri"
+require "wait_group"
 require "querious-engine"
 require "./otlp_proto"
 
@@ -195,7 +196,7 @@ module Querious
       @runtime_env : RuntimeEnv?
       @on_error : ErrorHandler?
       @queue : Channel(BrokerEnvelope)
-      @worker_done : Channel(Nil)
+      @worker_wg = WaitGroup.new
       @running = Atomic(Bool).new(false)
       @closed = Atomic(Bool).new(false)
 
@@ -222,7 +223,6 @@ module Querious
         raise ArgumentError.new("worker_count must be >= 1") if @worker_count < 1
         raise ArgumentError.new("max_retries must be >= 0") if @max_retries < 0
         @queue = Channel(BrokerEnvelope).new(@queue_capacity)
-        @worker_done = Channel(Nil).new(@worker_count)
       end
 
       def running? : Bool
@@ -234,6 +234,7 @@ module Querious
         return self if @running.swap(true)
         @closed.set(false)
 
+        @worker_wg.add(@worker_count)
         @worker_count.times do
           spawn_worker do
             begin
@@ -241,7 +242,7 @@ module Querious
                 dispatch_envelope(env)
               end
             ensure
-              @worker_done.send(nil) rescue nil
+              @worker_wg.done
             end
           end
         end
@@ -260,12 +261,14 @@ module Querious
           end
         end
         if was_running
-          @worker_count.times do
-            select
-            when @worker_done.receive?
-            when timeout(5.seconds)
-              break
-            end
+          done_ch = Channel(Nil).new(1)
+          spawn do
+            @worker_wg.wait
+            done_ch.send(nil) rescue nil
+          end
+          select
+          when done_ch.receive?
+          when timeout(5.seconds)
           end
         end
       end

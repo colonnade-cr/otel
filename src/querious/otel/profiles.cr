@@ -179,244 +179,36 @@ module Querious
     end
 
     # Full OpenTelemetry Profiles (`opentelemetry.proto.profiles.v1development`)
-    # Protobuf + JSON codec AND Google `pprof` (`perftools.profiles.Profile`)
-    # decoder/encoder mapping into canonical `OtelProfileSample` structures.
+    # Protobuf + JSON codec (delegating wire/JSON serialization to `::OTLP`)
+    # AND Google `pprof` (`perftools.profiles.Profile`) decoder/encoder mapping
+    # into canonical `OtelProfileSample` structures.
     module ProfilesCodec
       extend self
 
       # ------------------------------------------------------------------
-      # OTLP Profiles v1development (Protobuf)
+      # OTLP Profiles v1development (Protobuf) — delegated to `::OTLP::Protobuf`
       # ------------------------------------------------------------------
 
       def decode_otlp_profiles(bytes : Bytes, tenant_id : String = "default") : Array(OtelProfileSample)
-        samples = [] of OtelProfileSample
-        return samples if bytes.empty?
-
-        resource_blobs = [] of Bytes
-        dict = ProfilesDictionary.new
-
-        r = WireReader.new(bytes)
-        r.each_field do |fn, wt|
-          case fn
-          when 1 then resource_blobs << r.read_bytes
-          when 2 then dict = decode_dictionary(r.read_bytes)
-          else        r.skip(wt)
-          end
-        end
-
-        resource_blobs.each do |rb|
-          decode_resource_profiles(rb, dict, tenant_id, samples)
-        end
-        samples
+        return [] of OtelProfileSample if bytes.empty?
+        flatten_otlp_profiles(::OTLP::Protobuf.decode_profiles(bytes), tenant_id)
       end
 
       # Encodes canonical `OtelProfileSample`s into an OTLP v1development
-      # `ExportProfilesServiceRequest` / `ProfilesData` Protobuf payload.
+      # `ExportProfilesServiceRequest` / `ProfilesData` Protobuf payload via `::OTLP::Protobuf`.
       def encode_otlp_profiles(samples : Array(OtelProfileSample)) : Bytes
-        w = WireWriter.new
-        return w.to_slice if samples.empty?
-
-        string_table = [""]
-        string_idx = {"" => 0}
-        intern = ->(s : String) : Int32 {
-          if idx = string_idx[s]?
-            idx
-          else
-            idx = string_table.size
-            string_table << s
-            string_idx[s] = idx
-            idx
-          end
-        }
-
-        func_table = [ProfileFunction.new]
-        func_idx = {} of String => Int32
-        loc_table = [ProfileLocation.new]
-        loc_idx = {} of Int32 => Int32
-        link_table = [ProfileLink.new]
-        link_idx = {} of {String, String} => Int32
-        attr_table = [] of {String, JSON::Any}
-
-        # Group by service_name
-        grouped = {} of String => Array(OtelProfileSample)
-        samples.each do |s|
-          list = grouped[s.service_name]?
-          if list
-            list << s
-          else
-            grouped[s.service_name] = [s]
-          end
-        end
-
-        grouped.each do |svc_name, svc_samples|
-          rpw = WireWriter.new
-          # resource
-          rw = WireWriter.new
-          unless svc_name.empty?
-            rw.write_message_field(1, OtlpProto.encode_key_value("service.name", JSON::Any.new(svc_name)))
-          end
-          rpw.write_message_field(1, rw.to_slice) unless rw.to_slice.empty?
-
-          # scope_profiles
-          spw = WireWriter.new
-          first = svc_samples[0]
-          pw = WireWriter.new
-
-          # sample_type[]
-          st_parts = first.sample_type.split('/', 2)
-          vtw = WireWriter.new
-          vtw.write_varint_field(1, intern.call(st_parts[0]? || "samples"))
-          vtw.write_varint_field(2, intern.call(st_parts[1]? || "count"))
-          pw.write_message_field(1, vtw.to_slice)
-
-          profile_loc_indices = [] of Int32
-          svc_samples.each do |samp|
-            sw = WireWriter.new
-            frames = samp.stack_trace.empty? ? [] of String : samp.stack_trace.split(';')
-            start_idx = profile_loc_indices.size
-            frames.each do |fname|
-              fidx = func_idx[fname]? || begin
-                fi = func_table.size
-                func_table << ProfileFunction.new(name: fname)
-                func_idx[fname] = fi
-                fi
-              end
-              lidx = loc_idx[fidx]? || begin
-                li = loc_table.size
-                loc_table << ProfileLocation.new(lines: [ProfileLine.new(function_index: fidx, line: 0_i64)])
-                loc_idx[fidx] = li
-                li
-              end
-              profile_loc_indices << lidx
-            end
-
-            sw.write_varint_field(1, start_idx) if start_idx > 0
-            sw.write_varint_field(2, frames.size) if frames.size > 0
-            sw.write_packed_int64_field(3, samp.values)
-
-            # attributes -> attribute_table
-            attr_indices = [] of Int32
-            if !samp.attributes_json.empty? && samp.attributes_json != "{}"
-              begin
-                if h = JSON.parse(samp.attributes_json).as_h?
-                  h.each do |k, v|
-                    attr_indices << attr_table.size
-                    attr_table << {k, v}
-                  end
-                end
-              rescue JSON::ParseException
-              end
-            end
-            sw.write_packed_int32_field(4, attr_indices) unless attr_indices.empty?
-
-            if !samp.trace_id.empty? || !samp.span_id.empty?
-              lkey = {samp.trace_id, samp.span_id}
-              li = link_idx[lkey]? || begin
-                idx = link_table.size
-                link_table << ProfileLink.new(samp.trace_id, samp.span_id)
-                link_idx[lkey] = idx
-                idx
-              end
-              sw.write_varint_field(5, li)
-            end
-
-            unless samp.timestamps_unix_nano.empty?
-              sw.write_packed_uint64_field(6, samp.timestamps_unix_nano.map(&.to_u64!))
-            end
-
-            pw.write_message_field(2, sw.to_slice)
-          end
-
-          pw.write_packed_int32_field(3, profile_loc_indices) unless profile_loc_indices.empty?
-          pw.write_varint_field(4, first.time_unix_nano) if first.time_unix_nano > 0
-          pw.write_varint_field(5, first.duration_nano) if first.duration_nano > 0
-          unless first.period_type.empty?
-            pt_parts = first.period_type.split('/', 2)
-            ptw = WireWriter.new
-            ptw.write_varint_field(1, intern.call(pt_parts[0]? || ""))
-            ptw.write_varint_field(2, intern.call(pt_parts[1]? || ""))
-            pw.write_message_field(6, ptw.to_slice)
-          end
-          pw.write_varint_field(7, first.period) if first.period > 0
-          unless first.profile_id.empty?
-            pw.write_bytes_field(10, OtlpProto.hex_to_bytes(first.profile_id))
-          end
-
-          spw.write_message_field(2, pw.to_slice)
-          rpw.write_message_field(2, spw.to_slice)
-          w.write_message_field(1, rpw.to_slice)
-        end
-
-        # Write ProfilesDictionary (field 2)
-        dw = WireWriter.new
-        loc_table.each do |loc|
-          lw = WireWriter.new
-          lw.write_varint_field(1, loc.mapping_index) if loc.mapping_index > 0
-          lw.write_varint_field(2, loc.address) if loc.address > 0
-          loc.lines.each do |ln|
-            lnw = WireWriter.new
-            lnw.write_varint_field(1, ln.function_index) if ln.function_index > 0
-            lnw.write_varint_field(2, ln.line) if ln.line > 0
-            lnw.write_varint_field(3, ln.column) if ln.column > 0
-            lw.write_message_field(3, lnw.to_slice)
-          end
-          dw.write_message_field(2, lw.to_slice)
-        end
-        func_table.each do |fn|
-          fw = WireWriter.new
-          fw.write_varint_field(1, intern.call(fn.name)) unless fn.name.empty?
-          fw.write_varint_field(2, intern.call(fn.system_name)) unless fn.system_name.empty?
-          fw.write_varint_field(3, intern.call(fn.filename)) unless fn.filename.empty?
-          fw.write_varint_field(4, fn.start_line) if fn.start_line > 0
-          dw.write_message_field(3, fw.to_slice)
-        end
-        link_table.each do |lk|
-          lkw = WireWriter.new
-          lkw.write_bytes_field(1, OtlpProto.hex_to_bytes(lk.trace_id)) unless lk.trace_id.empty?
-          lkw.write_bytes_field(2, OtlpProto.hex_to_bytes(lk.span_id)) unless lk.span_id.empty?
-          dw.write_message_field(4, lkw.to_slice)
-        end
-        string_table.each do |str|
-          dw.write_string_field_always(5, str)
-        end
-        attr_table.each do |(k, v)|
-          dw.write_message_field(6, OtlpProto.encode_key_value(k, v))
-        end
-
-        w.write_message_field(2, dw.to_slice)
-        w.to_slice
+        return Bytes.empty if samples.empty?
+        ::OTLP::Protobuf.encode_profiles(build_otlp_profiles_data(samples))
       end
 
       # ------------------------------------------------------------------
-      # OTLP Profiles v1development (JSON)
+      # OTLP Profiles v1development (JSON) — delegated to `::OTLP::JSON`
       # ------------------------------------------------------------------
 
       def decode_otlp_profiles_json(payload : String | Bytes, tenant_id : String = "default") : Array(OtelProfileSample)
         str = payload.is_a?(String) ? payload : String.new(payload)
-        samples = [] of OtelProfileSample
-        return samples if str.blank?
-
-        root = JSON.parse(str)
-        dict = parse_dictionary_json(root["dictionary"]?)
-        resource_profiles = root["resourceProfiles"]?.try(&.as_a?)
-        return samples unless resource_profiles
-
-        resource_profiles.each do |rp|
-          service_name, res_attrs_json = OtlpProto.extract_resource_json(rp["resource"]?)
-          scope_profiles = rp["scopeProfiles"]?.try(&.as_a?)
-          next unless scope_profiles
-
-          scope_profiles.each do |sp|
-            profiles = sp["profiles"]?.try(&.as_a?)
-            next unless profiles
-
-            profiles.each do |prof|
-              decode_profile_json(prof, dict, service_name, res_attrs_json, tenant_id, samples)
-            end
-          end
-        end
-
-        samples
+        return [] of OtelProfileSample if str.blank?
+        flatten_otlp_profiles(::OTLP::JSON.decode_profiles(str), tenant_id)
       end
 
       # ------------------------------------------------------------------
@@ -456,7 +248,7 @@ module Querious
         period_type_raw : {Int64, Int64}? = nil
         period = 0_i64
 
-        r = WireReader.new(raw)
+        r = ::Protobuf::Reader.new(raw)
         r.each_field do |fn, wt|
           case fn
           when 1 # sample_type
@@ -505,27 +297,19 @@ module Querious
           trace_id = ""
           span_id = ""
 
-          sr = WireReader.new(sb)
+          sr = ::Protobuf::Reader.new(sb)
           sr.each_field do |sfn, swt|
             case sfn
             when 1
-              if swt == Querious::Flight::Protobuf::WIRE_LEN
-                sr.read_packed_uint64s(loc_ids)
-              else
-                loc_ids << sr.read_varint
-              end
+              sr.read_packed_uint64s(swt, into: loc_ids)
             when 2
-              if swt == Querious::Flight::Protobuf::WIRE_LEN
-                sr.read_packed_int64s(values)
-              else
-                values << sr.read_int64
-              end
+              sr.read_packed_int64s(swt, into: values)
             when 3 # Label
               k_i = 0_i64
               s_i = 0_i64
               num = 0_i64
               has_str = false
-              lr = WireReader.new(sr.read_bytes)
+              lr = ::Protobuf::Reader.new(sr.read_bytes)
               lr.each_field do |lfn, lwt|
                 case lfn
                 when 1 then k_i = lr.read_int64
@@ -612,7 +396,7 @@ module Querious
 
       # Encodes canonical `OtelProfileSample`s into a `perftools.profiles.Profile` protobuf.
       def encode_pprof(samples : Array(OtelProfileSample)) : Bytes
-        w = WireWriter.new
+        w = ::Protobuf::Writer.new
         return w.to_slice if samples.empty?
 
         strings = [""]
@@ -630,7 +414,7 @@ module Querious
 
         first = samples[0]
         st_parts = first.sample_type.split('/', 2)
-        vtw = WireWriter.new
+        vtw = ::Protobuf::Writer.new
         vtw.write_varint_field(1, intern.call(st_parts[0]? || "cpu"))
         vtw.write_varint_field(2, intern.call(st_parts[1]? || "nanoseconds"))
         w.write_message_field(1, vtw.to_slice)
@@ -641,7 +425,7 @@ module Querious
         locs = [] of {UInt64, UInt64}
 
         samples.each do |samp|
-          sw = WireWriter.new
+          sw = ::Protobuf::Writer.new
           frames = samp.stack_trace.empty? ? [] of String : samp.stack_trace.split(';')
           # pprof stores leaf-first
           samp_loc_ids = [] of UInt64
@@ -663,13 +447,13 @@ module Querious
           sw.write_packed_uint64_field(1, samp_loc_ids) unless samp_loc_ids.empty?
           sw.write_packed_int64_field(2, samp.values) unless samp.values.empty?
           unless samp.trace_id.empty?
-            lw = WireWriter.new
+            lw = ::Protobuf::Writer.new
             lw.write_varint_field(1, intern.call("trace_id"))
             lw.write_varint_field(2, intern.call(samp.trace_id))
             sw.write_message_field(3, lw.to_slice)
           end
           unless samp.span_id.empty?
-            lw = WireWriter.new
+            lw = ::Protobuf::Writer.new
             lw.write_varint_field(1, intern.call("span_id"))
             lw.write_varint_field(2, intern.call(samp.span_id))
             sw.write_message_field(3, lw.to_slice)
@@ -678,27 +462,27 @@ module Querious
         end
 
         locs.each do |(lid, fid)|
-          lw = WireWriter.new
+          lw = ::Protobuf::Writer.new
           lw.write_varint_field(1, lid)
-          lnw = WireWriter.new
+          lnw = ::Protobuf::Writer.new
           lnw.write_varint_field(1, fid)
           lw.write_message_field(4, lnw.to_slice)
           w.write_message_field(4, lw.to_slice)
         end
 
         funcs.each do |(fid, name_i)|
-          fw = WireWriter.new
+          fw = ::Protobuf::Writer.new
           fw.write_varint_field(1, fid)
           fw.write_varint_field(2, name_i)
           w.write_message_field(5, fw.to_slice)
         end
 
-        strings.each { |s| w.write_string_field_always(6, s) }
+        strings.each { |s| w.write_string_field(6, s, emit_empty: true) }
         w.write_varint_field(9, first.time_unix_nano) if first.time_unix_nano > 0
         w.write_varint_field(10, first.duration_nano) if first.duration_nano > 0
         unless first.period_type.empty?
           pt_parts = first.period_type.split('/', 2)
-          ptw = WireWriter.new
+          ptw = ::Protobuf::Writer.new
           ptw.write_varint_field(1, intern.call(pt_parts[0]? || ""))
           ptw.write_varint_field(2, intern.call(pt_parts[1]? || ""))
           w.write_message_field(11, ptw.to_slice)
@@ -708,367 +492,253 @@ module Querious
       end
 
       # ------------------------------------------------------------------
-      # Private OTLP Profiles Helpers
+      # Private OTLP <-> Flattened Row Conversion Helpers
       # ------------------------------------------------------------------
 
-      private def decode_dictionary(bytes : Bytes) : ProfilesDictionary
-        mappings_raw = [] of {UInt64, UInt64, UInt64, Int32, Array(Int32)}
-        locations = [] of ProfileLocation
-        functions_raw = [] of {Int32, Int32, Int32, Int64}
-        links = [] of ProfileLink
-        strings = [] of String
-        attrs = [] of {String, JSON::Any}
-        stacks = [] of Array(Int32)
+      private def flatten_otlp_profiles(data : ::OTLP::ProfilesData, tenant_id : String) : Array(OtelProfileSample)
+        samples = [] of OtelProfileSample
+        dict = convert_dictionary(data.dictionary)
 
-        r = WireReader.new(bytes)
-        r.each_field do |fn, wt|
-          case fn
-          when 1 # mapping_table
-            ms = 0_u64
-            ml = 0_u64
-            fo = 0_u64
-            fi = 0
-            ai = [] of Int32
-            mr = WireReader.new(r.read_bytes)
-            mr.each_field do |mfn, mwt|
-              case mfn
-              when 1 then ms = mr.read_varint
-              when 2 then ml = mr.read_varint
-              when 3 then fo = mr.read_varint
-              when 4 then fi = mr.read_int32
-              when 5
-                mwt == Querious::Flight::Protobuf::WIRE_LEN ? mr.read_packed_int32s(ai) : (ai << mr.read_int32)
-              else
-                mr.skip(mwt)
+        data.resource_profiles.each do |rp|
+          service_name, res_attrs_json = OtlpProto.otlp_resource_to_service_and_json(rp.resource)
+          rp.scope_profiles.each do |sp|
+            sp.profiles.each do |prof|
+              sample_types = prof.sample_types.map do |vt|
+                ProfileValueType.new(
+                  dict.string_at(vt.type_strindex),
+                  dict.string_at(vt.unit_strindex),
+                  vt.aggregation_temporality.value,
+                )
+              end
+              primary_st = sample_types.first?.try(&.label) || ""
+              st_json = sample_types.to_json
+              pt_label = if pt = prof.period_type
+                           ProfileValueType.new(
+                             dict.string_at(pt.type_strindex),
+                             dict.string_at(pt.unit_strindex),
+                             pt.aggregation_temporality.value,
+                           ).label
+                         else
+                           ""
+                         end
+              prof_attrs = dict.resolve_attributes(prof.attribute_indices)
+              time_ns = prof.time_unix_nano.to_i64!
+              duration_ns = prof.duration_nano.to_i64!
+              profile_id = prof.profile_id_hex
+
+              prof.samples.each do |samp|
+                resolved_locs = (samp.stack_index >= 0 && samp.stack_index < dict.stack_table.size) ? dict.stack_table[samp.stack_index] : [] of Int32
+                stack_str, frames_json = resolve_otlp_stack(resolved_locs, dict)
+                link = (samp.link_index > 0 && samp.link_index < dict.link_table.size) ? dict.link_table[samp.link_index] : ProfileLink.new
+                merged_attrs = prof_attrs.merge(dict.resolve_attributes(samp.attribute_indices))
+                timestamps = samp.timestamps_unix_nano.map(&.to_i64!)
+
+                samples << OtelProfileSample.new(
+                  time_unix_nano: timestamps.first? || time_ns,
+                  duration_nano: duration_ns,
+                  service_name: service_name,
+                  profile_id: profile_id,
+                  sample_type: primary_st,
+                  sample_types_json: st_json,
+                  values: samp.values,
+                  timestamps_unix_nano: timestamps,
+                  period_type: pt_label,
+                  period: prof.period,
+                  stack_trace: stack_str,
+                  frames_json: frames_json,
+                  trace_id: link.trace_id,
+                  span_id: link.span_id,
+                  attributes_json: OtlpProto.serialize_attributes(merged_attrs),
+                  resource_attributes_json: res_attrs_json,
+                  tenant_id: tenant_id,
+                )
               end
             end
-            mappings_raw << {ms, ml, fo, fi, ai}
-          when 2 # location_table
-            midx = 0
-            addr = 0_u64
-            lines = [] of ProfileLine
-            ai = [] of Int32
-            lr = WireReader.new(r.read_bytes)
-            lr.each_field do |lfn, lwt|
-              case lfn
-              when 1 then midx = lr.read_int32
-              when 2 then addr = lr.read_varint
-              when 3
-                fidx = 0
-                ln = 0_i64
-                col = 0_i64
-                lnr = WireReader.new(lr.read_bytes)
-                lnr.each_field do |lnfn, lnwt|
-                  case lnfn
-                  when 1 then fidx = lnr.read_int32
-                  when 2 then ln = lnr.read_int64
-                  when 3 then col = lnr.read_int64
-                  else        lnr.skip(lnwt)
-                  end
-                end
-                lines << ProfileLine.new(fidx, ln, col)
-              when 4
-                lwt == Querious::Flight::Protobuf::WIRE_LEN ? lr.read_packed_int32s(ai) : (ai << lr.read_int32)
-              else
-                lr.skip(lwt)
-              end
-            end
-            locations << ProfileLocation.new(midx, addr, lines, ai)
-          when 3 # function_table
-            ni = 0
-            si = 0
-            fi = 0
-            sl = 0_i64
-            fr = WireReader.new(r.read_bytes)
-            fr.each_field do |ffn, fwt|
-              case ffn
-              when 1 then ni = fr.read_int32
-              when 2 then si = fr.read_int32
-              when 3 then fi = fr.read_int32
-              when 4 then sl = fr.read_int64
-              else        fr.skip(fwt)
-              end
-            end
-            functions_raw << {ni, si, fi, sl}
-          when 4 # link_table
-            tid = ""
-            sid = ""
-            lkr = WireReader.new(r.read_bytes)
-            lkr.each_field do |lkfn, lkwt|
-              case lkfn
-              when 1 then tid = lkr.read_bytes.hexstring
-              when 2 then sid = lkr.read_bytes.hexstring
-              else        lkr.skip(lkwt)
-              end
-            end
-            links << ProfileLink.new(tid, sid)
-          when 5 # string_table
-            strings << r.read_string
-          when 6 # attribute_table
-            attrs << OtlpProto.decode_key_value(r.read_bytes)
-          when 7 # stack_table (opentelemetry-proto 0.31+)
-            slocs = [] of Int32
-            str = WireReader.new(r.read_bytes)
-            str.each_field do |sfn, swt|
-              if sfn == 1
-                swt == Querious::Flight::Protobuf::WIRE_LEN ? str.read_packed_int32s(slocs) : (slocs << str.read_int32)
-              else
-                str.skip(swt)
-              end
-            end
-            stacks << slocs
-          else
-            r.skip(wt)
           end
         end
 
-        str_at = ->(i : Int32) : String { (i >= 0 && i < strings.size) ? strings[i] : "" }
-        mappings = mappings_raw.map { |(ms, ml, fo, fi, ai)| ProfileMapping.new(ms, ml, fo, str_at.call(fi), ai) }
-        functions = functions_raw.map { |(ni, si, fi, sl)| ProfileFunction.new(str_at.call(ni), str_at.call(si), str_at.call(fi), sl) }
+        samples
+      end
 
+      private def convert_dictionary(d : ::OTLP::ProfilesDictionary) : ProfilesDictionary
+        strings = d.string_table
+        mappings = d.mapping_table.map do |m|
+          ProfileMapping.new(
+            memory_start: m.memory_start,
+            memory_limit: m.memory_limit,
+            file_offset: m.file_offset,
+            filename: d.string_at(m.filename_strindex),
+            attribute_indices: m.attribute_indices,
+          )
+        end
+        locations = d.location_table.map do |loc|
+          lines = loc.lines.map { |ln| ProfileLine.new(ln.function_index, ln.line, ln.column) }
+          ProfileLocation.new(loc.mapping_index, loc.address, lines, loc.attribute_indices)
+        end
+        functions = d.function_table.map do |f|
+          ProfileFunction.new(
+            name: d.string_at(f.name_strindex),
+            system_name: d.string_at(f.system_name_strindex),
+            filename: d.string_at(f.filename_strindex),
+            start_line: f.start_line,
+          )
+        end
+        links = d.link_table.map { |lk| ProfileLink.new(lk.trace_id_hex, lk.span_id_hex) }
+        attrs = d.attribute_table.map do |kvu|
+          {d.string_at(kvu.key_strindex), OtlpProto.otlp_any_to_json(kvu.value)}
+        end
+        stacks = d.stack_table.map(&.location_indices)
         ProfilesDictionary.new(mappings, locations, functions, links, strings, attrs, stacks)
       end
 
-      private def decode_resource_profiles(
-        bytes : Bytes,
-        dict : ProfilesDictionary,
-        tenant_id : String,
-        out_samples : Array(OtelProfileSample),
-      ) : Nil
-        service_name = ""
-        res_attrs_json = "{}"
-        scope_blobs = [] of Bytes
-
-        r = WireReader.new(bytes)
-        r.each_field do |fn, wt|
-          case fn
-          when 1 then service_name, res_attrs_json = OtlpProto.decode_resource(r.read_bytes)
-          when 2 then scope_blobs << r.read_bytes
-          else        r.skip(wt)
-          end
-        end
-
-        scope_blobs.each do |sb|
-          sr = WireReader.new(sb)
-          sr.each_field do |sfn, swt|
-            if sfn == 2 && swt == Querious::Flight::Protobuf::WIRE_LEN
-              decode_profile(sr.read_bytes, dict, service_name, res_attrs_json, tenant_id, out_samples)
-            else
-              sr.skip(swt)
-            end
-          end
-        end
-      end
-
-      private def decode_profile(
-        bytes : Bytes,
-        dict : ProfilesDictionary,
-        service_name : String,
-        res_attrs_json : String,
-        tenant_id : String,
-        out_samples : Array(OtelProfileSample),
-      ) : Nil
-        sample_types = [] of ProfileValueType
-        sample_blobs = [] of Bytes
-        loc_indices = [] of Int32
-        time_ns = 0_i64
-        duration_ns = 0_i64
-        period_type = ""
-        period = 0_i64
-        profile_id = ""
-        prof_attr_indices = [] of Int32
-
-        has_stack_table = !dict.stack_table.empty?
-        saw_v031_time = false
-
-        r = WireReader.new(bytes)
-        r.each_field do |fn, wt|
-          case fn
-          when 1 then sample_types << decode_value_type(r.read_bytes, dict)
-          when 2 then sample_blobs << r.read_bytes
-          when 3
-            if wt == Querious::Flight::Protobuf::WIRE_FIXED64
-              time_ns = r.read_fixed64.to_i64!
-              saw_v031_time = true
-            else
-              wt == Querious::Flight::Protobuf::WIRE_LEN ? r.read_packed_int32s(loc_indices) : (loc_indices << r.read_int32)
-            end
-          when 4
-            if has_stack_table || saw_v031_time
-              duration_ns = r.read_int64
-            else
-              time_ns = (wt == Querious::Flight::Protobuf::WIRE_FIXED64) ? r.read_fixed64.to_i64! : r.read_int64
-            end
-          when 5
-            if wt == Querious::Flight::Protobuf::WIRE_LEN
-              period_type = decode_value_type(r.read_bytes, dict).label
-            else
-              duration_ns = r.read_int64
-            end
-          when 6
-            if wt == Querious::Flight::Protobuf::WIRE_LEN
-              period_type = decode_value_type(r.read_bytes, dict).label
-            else
-              period = r.read_int64
-            end
-          when 7 then period = r.read_int64
-          when 8
-            if (has_stack_table || saw_v031_time) && wt == Querious::Flight::Protobuf::WIRE_LEN
-              profile_id = r.read_bytes.hexstring
-            else
-              r.skip(wt)
-            end
-          when 10
-            if !(has_stack_table || saw_v031_time) && wt == Querious::Flight::Protobuf::WIRE_LEN
-              profile_id = r.read_bytes.hexstring
-            else
-              r.skip(wt)
-            end
-          when 14
-            wt == Querious::Flight::Protobuf::WIRE_LEN ? r.read_packed_int32s(prof_attr_indices) : (prof_attr_indices << r.read_int32)
+      private def build_otlp_profiles_data(samples : Array(OtelProfileSample)) : ::OTLP::ProfilesData
+        string_table = [""]
+        string_idx = {"" => 0}
+        intern = ->(s : String) : Int32 {
+          if idx = string_idx[s]?
+            idx
           else
-            r.skip(wt)
+            idx = string_table.size
+            string_table << s
+            string_idx[s] = idx
+            idx
+          end
+        }
+
+        mapping_table = [::OTLP::ProfileMapping.new]
+        func_table = [::OTLP::ProfileFunction.new]
+        func_idx = {} of String => Int32
+        loc_table = [::OTLP::ProfileLocation.new]
+        loc_idx = {} of Int32 => Int32
+        link_table = [::OTLP::ProfileLink.new]
+        link_idx = {} of {String, String} => Int32
+        attr_table = [::OTLP::KeyValueAndUnit.new]
+        stack_table = [::OTLP::ProfileStack.new]
+        stack_idx = {} of Array(Int32) => Int32
+
+        grouped = {} of String => Array(OtelProfileSample)
+        samples.each do |s|
+          list = grouped[s.service_name]?
+          if list
+            list << s
+          else
+            grouped[s.service_name] = [s]
           end
         end
 
-        primary_st = sample_types.first?.try(&.label) || ""
-        st_json = sample_types.to_json
-        prof_attrs = dict.resolve_attributes(prof_attr_indices)
+        resource_profiles = [] of ::OTLP::ResourceProfiles
+        grouped.each do |svc_name, svc_samples|
+          first = svc_samples[0]
+          res = OtlpProto.build_otlp_resource(svc_name, first.resource_attributes_json)
 
-        sample_blobs.each do |sb|
-          loc_start = 0
-          loc_len = 0
-          stack_index = 0
-          direct_locs = [] of Int32
-          values = [] of Int64
-          attr_indices = [] of Int32
-          link_index = 0
-          timestamps = [] of Int64
+          st_parts = first.sample_type.split('/', 2)
+          sample_types = [::OTLP::ProfileValueType.new(
+            type_strindex: intern.call(st_parts[0]? || "samples"),
+            unit_strindex: intern.call(st_parts[1]? || "count"),
+          )]
 
-          sr = WireReader.new(sb)
-          if has_stack_table
-            sr.each_field do |sfn, swt|
-              case sfn
-              when 1 then stack_index = sr.read_int32
-              when 2
-                if swt == Querious::Flight::Protobuf::WIRE_LEN
-                  sr.read_packed_int64s(values)
-                else
-                  values << sr.read_int64
-                end
-              when 3
-                if swt == Querious::Flight::Protobuf::WIRE_LEN
-                  sr.read_packed_int32s(attr_indices)
-                else
-                  attr_indices << sr.read_int32
-                end
-              when 4 then link_index = sr.read_int32
-              when 5
-                if swt == Querious::Flight::Protobuf::WIRE_LEN
-                  tmp_ts = [] of UInt64
-                  sr.read_packed_fixed64s(tmp_ts)
-                  tmp_ts.each { |t| timestamps << t.to_i64! }
-                elsif swt == Querious::Flight::Protobuf::WIRE_FIXED64
-                  timestamps << sr.read_fixed64.to_i64!
-                else
-                  timestamps << sr.read_int64
-                end
-              else
-                sr.skip(swt)
+          otlp_samples = [] of ::OTLP::ProfileSample
+          svc_samples.each do |samp|
+            frames = samp.stack_trace.empty? ? [] of String : samp.stack_trace.split(';')
+            loc_indices = frames.map do |fname|
+              fidx = func_idx[fname]? || begin
+                fi = func_table.size
+                func_table << ::OTLP::ProfileFunction.new(name_strindex: intern.call(fname))
+                func_idx[fname] = fi
+                fi
+              end
+              loc_idx[fidx]? || begin
+                li = loc_table.size
+                loc_table << ::OTLP::ProfileLocation.new(lines: [::OTLP::ProfileLine.new(function_index: fidx, line: 0_i64)])
+                loc_idx[fidx] = li
+                li
               end
             end
-          else
-            sr.each_field do |sfn, swt|
-              case sfn
-              when 1
-                if swt == Querious::Flight::Protobuf::WIRE_LEN
-                  sr.read_packed_int32s(direct_locs)
-                else
-                  v = sr.read_int32
-                  loc_start = v
-                  direct_locs << v
+
+            si = if loc_indices.empty?
+                   0
+                 else
+                   stack_idx[loc_indices]? || begin
+                     idx = stack_table.size
+                     stack_table << ::OTLP::ProfileStack.new(loc_indices)
+                     stack_idx[loc_indices] = idx
+                     idx
+                   end
+                 end
+
+            attr_indices = [] of Int32
+            if !samp.attributes_json.empty? && samp.attributes_json != "{}"
+              begin
+                if h = JSON.parse(samp.attributes_json).as_h?
+                  h.each do |k, v|
+                    attr_indices << attr_table.size
+                    attr_table << ::OTLP::KeyValueAndUnit.new(
+                      key_strindex: intern.call(k),
+                      value: OtlpProto.json_to_otlp_any(v),
+                    )
+                  end
                 end
-              when 2 then loc_len = sr.read_int32
-              when 3
-                if swt == Querious::Flight::Protobuf::WIRE_LEN
-                  sr.read_packed_int64s(values)
-                else
-                  values << sr.read_int64
-                end
-              when 4
-                if swt == Querious::Flight::Protobuf::WIRE_LEN
-                  sr.read_packed_int32s(attr_indices)
-                else
-                  attr_indices << sr.read_int32
-                end
-              when 5 then link_index = sr.read_int32
-              when 6
-                if swt == Querious::Flight::Protobuf::WIRE_LEN
-                  sr.read_packed_int64s(timestamps)
-                elsif swt == Querious::Flight::Protobuf::WIRE_FIXED64
-                  timestamps << sr.read_fixed64.to_i64!
-                else
-                  timestamps << sr.read_int64
-                end
-              else
-                sr.skip(swt)
+              rescue JSON::ParseException
               end
             end
+
+            li = 0
+            if !samp.trace_id.empty? || !samp.span_id.empty?
+              lkey = {samp.trace_id, samp.span_id}
+              li = link_idx[lkey]? || begin
+                idx = link_table.size
+                link_table << ::OTLP::ProfileLink.new(
+                  trace_id: OtlpProto.hex_to_bytes(samp.trace_id),
+                  span_id: OtlpProto.hex_to_bytes(samp.span_id),
+                )
+                link_idx[lkey] = idx
+                idx
+              end
+            end
+
+            otlp_samples << ::OTLP::ProfileSample.new(
+              stack_index: si,
+              values: samp.values,
+              attribute_indices: attr_indices,
+              link_index: li,
+              timestamps_unix_nano: samp.timestamps_unix_nano.map(&.to_u64!),
+            )
           end
 
-          resolved_locs = if has_stack_table
-                            (stack_index >= 0 && stack_index < dict.stack_table.size) ? dict.stack_table[stack_index] : [] of Int32
-                          elsif loc_len > 0 && !loc_indices.empty?
-                            slice_end = Math.min(loc_start + loc_len, loc_indices.size)
-                            loc_start < slice_end ? loc_indices[loc_start...slice_end] : [] of Int32
-                          elsif !direct_locs.empty? && direct_locs.size > 1
-                            direct_locs
-                          elsif loc_len == 0 && loc_indices.empty? && !direct_locs.empty? && direct_locs[0] > 0
-                            direct_locs
-                          else
-                            [] of Int32
-                          end
+          period_type = unless first.period_type.empty?
+            pt_parts = first.period_type.split('/', 2)
+            ::OTLP::ProfileValueType.new(
+              type_strindex: intern.call(pt_parts[0]? || ""),
+              unit_strindex: intern.call(pt_parts[1]? || ""),
+            )
+          end
 
-          stack_str, frames_json = resolve_otlp_stack(resolved_locs, dict)
-          link = (link_index > 0 && link_index < dict.link_table.size) ? dict.link_table[link_index] : ProfileLink.new
-          merged_attrs = prof_attrs.merge(dict.resolve_attributes(attr_indices))
-
-          out_samples << OtelProfileSample.new(
-            time_unix_nano: timestamps.first? || time_ns,
-            duration_nano: duration_ns,
-            service_name: service_name,
-            profile_id: profile_id,
-            sample_type: primary_st,
-            sample_types_json: st_json,
-            values: values,
-            timestamps_unix_nano: timestamps,
+          prof = ::OTLP::Profile.new(
+            sample_types: sample_types,
+            samples: otlp_samples,
+            time_unix_nano: first.time_unix_nano > 0 ? first.time_unix_nano.to_u64! : 0_u64,
+            duration_nano: first.duration_nano > 0 ? first.duration_nano.to_u64! : 0_u64,
             period_type: period_type,
-            period: period,
-            stack_trace: stack_str,
-            frames_json: frames_json,
-            trace_id: link.trace_id,
-            span_id: link.span_id,
-            attributes_json: OtlpProto.serialize_attributes(merged_attrs),
-            resource_attributes_json: res_attrs_json,
-            tenant_id: tenant_id,
+            period: first.period,
+            profile_id: first.profile_id.empty? ? Bytes.empty : OtlpProto.hex_to_bytes(first.profile_id),
+          )
+
+          resource_profiles << ::OTLP::ResourceProfiles.new(
+            resource: res,
+            scope_profiles: [::OTLP::ScopeProfiles.new(profiles: [prof])],
           )
         end
-      end
 
-      private def decode_value_type(bytes : Bytes, dict : ProfilesDictionary) : ProfileValueType
-        ti = 0
-        ui = 0
-        temp = 0
-        r = WireReader.new(bytes)
-        r.each_field do |fn, wt|
-          case fn
-          when 1 then ti = r.read_int32
-          when 2 then ui = r.read_int32
-          when 3 then temp = r.read_int32
-          else        r.skip(wt)
-          end
-        end
-        ProfileValueType.new(dict.string_at(ti), dict.string_at(ui), temp)
+        dict = ::OTLP::ProfilesDictionary.new(
+          mapping_table: mapping_table,
+          location_table: loc_table,
+          function_table: func_table,
+          link_table: link_table,
+          string_table: string_table,
+          attribute_table: attr_table,
+          stack_table: stack_table,
+        )
+        ::OTLP::ProfilesData.new(resource_profiles, dict)
       end
 
       private def resolve_otlp_stack(loc_indices : Array(Int32), dict : ProfilesDictionary) : {String, String}
@@ -1105,131 +775,10 @@ module Querious
         {names.join(';'), frames.to_json}
       end
 
-      private def parse_dictionary_json(node : JSON::Any?) : ProfilesDictionary
-        return ProfilesDictionary.new unless node
-        strings = (node["stringTable"]?.try(&.as_a?) || [] of JSON::Any).map { |s| s.as_s? || "" }
-        str_at = ->(i : Int32) : String { (i >= 0 && i < strings.size) ? strings[i] : "" }
-
-        mappings = (node["mappingTable"]?.try(&.as_a?) || [] of JSON::Any).map do |m|
-          ProfileMapping.new(
-            memory_start: OtlpProto.parse_json_u64(m["memoryStart"]?),
-            memory_limit: OtlpProto.parse_json_u64(m["memoryLimit"]?),
-            file_offset: OtlpProto.parse_json_u64(m["fileOffset"]?),
-            filename: str_at.call(OtlpProto.parse_json_i64(m["filenameStrindex"]?).to_i32),
-          )
-        end
-
-        functions = (node["functionTable"]?.try(&.as_a?) || [] of JSON::Any).map do |f|
-          ProfileFunction.new(
-            name: str_at.call(OtlpProto.parse_json_i64(f["nameStrindex"]?).to_i32),
-            system_name: str_at.call(OtlpProto.parse_json_i64(f["systemNameStrindex"]?).to_i32),
-            filename: str_at.call(OtlpProto.parse_json_i64(f["filenameStrindex"]?).to_i32),
-            start_line: OtlpProto.parse_json_i64(f["startLine"]?),
-          )
-        end
-
-        locations = (node["locationTable"]?.try(&.as_a?) || [] of JSON::Any).map do |loc|
-          lines = (loc["line"]?.try(&.as_a?) || [] of JSON::Any).map do |ln|
-            ProfileLine.new(
-              function_index: OtlpProto.parse_json_i64(ln["functionIndex"]?).to_i32,
-              line: OtlpProto.parse_json_i64(ln["line"]?),
-              column: OtlpProto.parse_json_i64(ln["column"]?),
-            )
-          end
-          ProfileLocation.new(
-            mapping_index: OtlpProto.parse_json_i64(loc["mappingIndex"]?).to_i32,
-            address: OtlpProto.parse_json_u64(loc["address"]?),
-            lines: lines,
-          )
-        end
-
-        links = (node["linkTable"]?.try(&.as_a?) || [] of JSON::Any).map do |lk|
-          ProfileLink.new(
-            trace_id: lk["traceId"]?.try(&.as_s?) || "",
-            span_id: lk["spanId"]?.try(&.as_s?) || "",
-          )
-        end
-
-        attrs = (node["attributeTable"]?.try(&.as_a?) || [] of JSON::Any).map do |kv|
-          {kv["key"]?.try(&.as_s?) || "", OtlpProto.parse_any_value_json(kv["value"]?)}
-        end
-
-        ProfilesDictionary.new(mappings, locations, functions, links, strings, attrs)
-      end
-
-      private def decode_profile_json(
-        prof : JSON::Any,
-        dict : ProfilesDictionary,
-        service_name : String,
-        res_attrs_json : String,
-        tenant_id : String,
-        out_samples : Array(OtelProfileSample),
-      ) : Nil
-        sample_types = (prof["sampleType"]?.try(&.as_a?) || [] of JSON::Any).map do |st|
-          ProfileValueType.new(
-            dict.string_at(OtlpProto.parse_json_i64(st["typeStrindex"]?).to_i32),
-            dict.string_at(OtlpProto.parse_json_i64(st["unitStrindex"]?).to_i32),
-          )
-        end
-        primary_st = sample_types.first?.try(&.label) || ""
-        st_json = sample_types.to_json
-
-        loc_indices = (prof["locationIndices"]?.try(&.as_a?) || [] of JSON::Any).map { |v| OtlpProto.parse_json_i64(v).to_i32 }
-        time_ns = OtlpProto.parse_json_i64(prof["timeNanos"]? || prof["timeUnixNano"]?)
-        duration_ns = OtlpProto.parse_json_i64(prof["durationNanos"]?)
-        period = OtlpProto.parse_json_i64(prof["period"]?)
-        pt_label = if pt = prof["periodType"]?
-                     ProfileValueType.new(
-                       dict.string_at(OtlpProto.parse_json_i64(pt["typeStrindex"]?).to_i32),
-                       dict.string_at(OtlpProto.parse_json_i64(pt["unitStrindex"]?).to_i32),
-                     ).label
-                   else
-                     ""
-                   end
-        profile_id = prof["profileId"]?.try(&.as_s?) || ""
-
-        samples = prof["sample"]?.try(&.as_a?) || [] of JSON::Any
-        samples.each do |s|
-          lstart = OtlpProto.parse_json_i64(s["locationsStartIndex"]?).to_i32
-          llen = OtlpProto.parse_json_i64(s["locationsLength"]?).to_i32
-          resolved_locs = if llen > 0 && !loc_indices.empty?
-                            loc_indices[lstart...Math.min(lstart + llen, loc_indices.size)]
-                          else
-                            (s["locationIndex"]?.try(&.as_a?) || [] of JSON::Any).map { |v| OtlpProto.parse_json_i64(v).to_i32 }
-                          end
-          vals = (s["value"]?.try(&.as_a?) || [] of JSON::Any).map { |v| OtlpProto.parse_json_i64(v) }
-          ts = (s["timestampsUnixNano"]?.try(&.as_a?) || [] of JSON::Any).map { |v| OtlpProto.parse_json_i64(v) }
-          attr_idxs = (s["attributeIndices"]?.try(&.as_a?) || [] of JSON::Any).map { |v| OtlpProto.parse_json_i64(v).to_i32 }
-          link_idx = OtlpProto.parse_json_i64(s["linkIndex"]?).to_i32
-          link = (link_idx > 0 && link_idx < dict.link_table.size) ? dict.link_table[link_idx] : ProfileLink.new
-          stack_str, frames_json = resolve_otlp_stack(resolved_locs, dict)
-
-          out_samples << OtelProfileSample.new(
-            time_unix_nano: ts.first? || time_ns,
-            duration_nano: duration_ns,
-            service_name: service_name,
-            profile_id: profile_id,
-            sample_type: primary_st,
-            sample_types_json: st_json,
-            values: vals,
-            timestamps_unix_nano: ts,
-            period_type: pt_label,
-            period: period,
-            stack_trace: stack_str,
-            frames_json: frames_json,
-            trace_id: link.trace_id,
-            span_id: link.span_id,
-            attributes_json: OtlpProto.serialize_attributes(dict.resolve_attributes(attr_idxs)),
-            resource_attributes_json: res_attrs_json,
-            tenant_id: tenant_id,
-          )
-        end
-      end
-
       private def decode_pprof_value_type(bytes : Bytes) : {Int64, Int64}
         t = 0_i64
         u = 0_i64
-        r = WireReader.new(bytes)
+        r = ::Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           case fn
           when 1 then t = r.read_int64
@@ -1246,7 +795,7 @@ module Querious
         ml = 0_u64
         fo = 0_u64
         fi = 0_i64
-        r = WireReader.new(bytes)
+        r = ::Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           case fn
           when 1 then id = r.read_varint
@@ -1265,7 +814,7 @@ module Querious
         mid = 0_u64
         addr = 0_u64
         lines = [] of {UInt64, Int64}
-        r = WireReader.new(bytes)
+        r = ::Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           case fn
           when 1 then id = r.read_varint
@@ -1274,7 +823,7 @@ module Querious
           when 4
             fid = 0_u64
             ln = 0_i64
-            lr = WireReader.new(r.read_bytes)
+            lr = ::Protobuf::Reader.new(r.read_bytes)
             lr.each_field do |lfn, lwt|
               case lfn
               when 1 then fid = lr.read_varint
@@ -1296,7 +845,7 @@ module Querious
         si = 0_i64
         fi = 0_i64
         sl = 0_i64
-        r = WireReader.new(bytes)
+        r = ::Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           case fn
           when 1 then id = r.read_varint

@@ -97,7 +97,7 @@ end
 json_mode = ARGV.includes?("--json")
 results = [] of BenchResult
 sink = 0_i64
-pool = Querious::Columnar::MemoryPool.new
+pool = Arrow::MemoryPool.new
 
 # 1. OTLP protobuf trace decode -> RecordBatch (10k spans)
 base_ns = 1_700_000_000_000_000_000_i64

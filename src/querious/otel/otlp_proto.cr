@@ -1,7 +1,9 @@
 require "json"
 require "base64"
 require "digest/sha256"
-require "querious-proto"
+require "sync"
+require "protobuf"
+require "otlp"
 
 module Querious
   module Otel
@@ -94,33 +96,24 @@ module Querious
       end
     end
 
-    # OTLP `Export*ServiceResponse.partial_success` payload.
-    struct ExportPartialSuccess
-      getter rejected_count : Int64
-      getter error_message : String
+    # OTLP `Export*ServiceResponse.partial_success` payload (aliased to `::OTLP::ExportPartialSuccess`).
+    alias ExportPartialSuccess = ::OTLP::ExportPartialSuccess
 
-      def initialize(@rejected_count : Int64 = 0_i64, @error_message : String = "")
-      end
-
-      def empty? : Bool
-        @rejected_count <= 0_i64 && @error_message.empty?
-      end
-    end
-
-    # `google.rpc.Status` wire representation for OTLP/HTTP protobuf & JSON error responses.
+    # `google.rpc.Status` wire representation for OTLP/HTTP protobuf & JSON error responses,
+    # delegating protobuf wire encoding/decoding to `::OTLP::Protobuf`.
     struct RpcStatus
       # Standard gRPC / google.rpc.Code values
-      CODE_OK                 =  0
-      CODE_CANCELLED          =  1
-      CODE_UNKNOWN            =  2
-      CODE_INVALID_ARGUMENT   =  3
-      CODE_DEADLINE_EXCEEDED  =  4
-      CODE_NOT_FOUND          =  5
-      CODE_PERMISSION_DENIED  =  7
-      CODE_RESOURCE_EXHAUSTED =  8
-      CODE_INTERNAL           = 13
-      CODE_UNAVAILABLE        = 14
-      CODE_UNAUTHENTICATED    = 16
+      CODE_OK                 = ::OTLP::RpcStatus::CODE_OK
+      CODE_CANCELLED          = ::OTLP::RpcStatus::CODE_CANCELLED
+      CODE_UNKNOWN            = ::OTLP::RpcStatus::CODE_UNKNOWN
+      CODE_INVALID_ARGUMENT   = ::OTLP::RpcStatus::CODE_INVALID_ARGUMENT
+      CODE_DEADLINE_EXCEEDED  = ::OTLP::RpcStatus::CODE_DEADLINE_EXCEEDED
+      CODE_NOT_FOUND          = ::OTLP::RpcStatus::CODE_NOT_FOUND
+      CODE_PERMISSION_DENIED  = ::OTLP::RpcStatus::CODE_PERMISSION_DENIED
+      CODE_RESOURCE_EXHAUSTED = ::OTLP::RpcStatus::CODE_RESOURCE_EXHAUSTED
+      CODE_INTERNAL           = ::OTLP::RpcStatus::CODE_INTERNAL
+      CODE_UNAVAILABLE        = ::OTLP::RpcStatus::CODE_UNAVAILABLE
+      CODE_UNAUTHENTICATED    = ::OTLP::RpcStatus::CODE_UNAUTHENTICATED
 
       getter code : Int32
       getter message : String
@@ -134,27 +127,14 @@ module Querious
       end
 
       def to_proto : Bytes
-        w = WireWriter.new
-        w.write_varint_field(1, @code)
-        w.write_string_field(2, @message)
-        @details.each { |d| w.write_bytes_field(3, d) }
-        w.to_slice
+        anys = @details.empty? ? ([] of ::Protobuf::Any) : @details.map { |d| ::Protobuf::Any.from_proto(d) }
+        ::OTLP::Protobuf.encode_rpc_status(::OTLP::RpcStatus.new(@code, @message, anys))
       end
 
       def self.from_proto(bytes : Bytes) : RpcStatus
-        code = 0
-        message = ""
-        details = [] of Bytes
-        r = WireReader.new(bytes)
-        r.each_field do |fn, wt|
-          case fn
-          when 1 then code = r.read_int32
-          when 2 then message = r.read_string
-          when 3 then details << r.read_bytes
-          else        r.skip(wt)
-          end
-        end
-        new(code, message, details)
+        decoded = ::OTLP::Protobuf.decode_rpc_status(bytes)
+        raw_details = decoded.details.empty? ? ([] of Bytes) : decoded.details.map(&.to_proto)
+        new(decoded.code, decoded.message, raw_details)
       end
 
       def to_json(json : JSON::Builder) : Nil
@@ -461,225 +441,20 @@ module Querious
       end
     end
 
-    # Protobuf v3 wire writer extending `Querious::Flight::Protobuf::Writer` with
-    # fixed64, sfixed64, fixed32, IEEE 754 double, bool, ZigZag sint32/sint64,
-    # packed repeated writers, and explicit oneof writers.
-    class WireWriter < Querious::Flight::Protobuf::Writer
-      def write_fixed64_field(field_num : Int32, value : UInt64 | Int64, emit_zero : Bool = false) : Nil
-        v = value.to_u64!
-        return if !emit_zero && v == 0_u64
-        write_tag(field_num, Querious::Flight::Protobuf::WIRE_FIXED64)
-        IO::ByteFormat::LittleEndian.encode(v, @io)
-      end
-
-      def write_sfixed64_field(field_num : Int32, value : Int64, emit_zero : Bool = false) : Nil
-        return if !emit_zero && value == 0_i64
-        write_tag(field_num, Querious::Flight::Protobuf::WIRE_FIXED64)
-        IO::ByteFormat::LittleEndian.encode(value, @io)
-      end
-
-      def write_double_field(field_num : Int32, value : Float64, emit_zero : Bool = false) : Nil
-        return if !emit_zero && value == 0.0
-        write_tag(field_num, Querious::Flight::Protobuf::WIRE_FIXED64)
-        IO::ByteFormat::LittleEndian.encode(value, @io)
-      end
-
-      def write_fixed32_field(field_num : Int32, value : UInt32, emit_zero : Bool = false) : Nil
-        return if !emit_zero && value == 0_u32
-        write_tag(field_num, Querious::Flight::Protobuf::WIRE_FIXED32)
-        IO::ByteFormat::LittleEndian.encode(value, @io)
-      end
-
-      def write_bool_field(field_num : Int32, value : Bool, emit_false : Bool = false) : Nil
-        return if !emit_false && !value
-        write_tag(field_num, Querious::Flight::Protobuf::WIRE_VARINT)
-        write_varint(value ? 1_u64 : 0_u64)
-      end
-
-      def write_sint32_field(field_num : Int32, value : Int32, emit_zero : Bool = false) : Nil
-        return if !emit_zero && value == 0
-        zigzag = ((value << 1) ^ (value >> 31)).to_u32!.to_u64
-        write_tag(field_num, Querious::Flight::Protobuf::WIRE_VARINT)
-        write_varint(zigzag)
-      end
-
-      def write_sint64_field(field_num : Int32, value : Int64, emit_zero : Bool = false) : Nil
-        return if !emit_zero && value == 0_i64
-        zigzag = ((value << 1) ^ (value >> 63)).to_u64!
-        write_tag(field_num, Querious::Flight::Protobuf::WIRE_VARINT)
-        write_varint(zigzag)
-      end
-
-      def write_varint_field(field_num : Int32, value : UInt32) : Nil
-        write_varint_field(field_num, value.to_u64)
-      end
-
+    # Backwards-compatible Protobuf v3 wire writer delegating to `::Protobuf::Writer`
+    # with `*_always` convenience helpers for downstream callers (`sequins-core`, specs).
+    class WireWriter < ::Protobuf::Writer
       def write_varint_field_always(field_num : Int32, value : Int64 | UInt64 | Int32 | UInt32) : Nil
-        write_tag(field_num, Querious::Flight::Protobuf::WIRE_VARINT)
-        write_varint(value.to_u64!)
+        write_varint_field(field_num, value, emit_default: true)
       end
 
       def write_string_field_always(field_num : Int32, str : String) : Nil
-        bytes = str.to_slice
-        write_tag(field_num, Querious::Flight::Protobuf::WIRE_LEN)
-        write_varint(bytes.size.to_u64)
-        @io.write(bytes) unless bytes.empty?
-      end
-
-      private def varint_byte_size(value : UInt64) : Int32
-        v = value
-        n = 1
-        while v >= 0x80_u64
-          v >>= 7
-          n += 1
-        end
-        n
-      end
-
-      def write_packed_uint64_field(field_num : Int32, values : Array(UInt64)) : Nil
-        return if values.empty?
-        total = 0_u64
-        values.each { |v| total += varint_byte_size(v).to_u64 }
-        write_tag(field_num, Querious::Flight::Protobuf::WIRE_LEN)
-        write_varint(total)
-        values.each { |v| write_varint(v) }
-      end
-
-      def write_packed_int64_field(field_num : Int32, values : Array(Int64)) : Nil
-        return if values.empty?
-        total = 0_u64
-        values.each { |v| total += varint_byte_size(v.to_u64!).to_u64 }
-        write_tag(field_num, Querious::Flight::Protobuf::WIRE_LEN)
-        write_varint(total)
-        values.each { |v| write_varint(v.to_u64!) }
-      end
-
-      def write_packed_int32_field(field_num : Int32, values : Array(Int32)) : Nil
-        return if values.empty?
-        total = 0_u64
-        values.each { |v| total += varint_byte_size(v.to_i64.to_u64!).to_u64 }
-        write_tag(field_num, Querious::Flight::Protobuf::WIRE_LEN)
-        write_varint(total)
-        values.each { |v| write_varint(v.to_i64.to_u64!) }
-      end
-
-      def write_packed_fixed64_field(field_num : Int32, values : Array(UInt64)) : Nil
-        return if values.empty?
-        write_tag(field_num, Querious::Flight::Protobuf::WIRE_LEN)
-        write_varint((values.size.to_u64) * 8_u64)
-        values.each { |v| IO::ByteFormat::LittleEndian.encode(v, @io) }
-      end
-
-      def write_packed_double_field(field_num : Int32, values : Array(Float64)) : Nil
-        return if values.empty?
-        write_tag(field_num, Querious::Flight::Protobuf::WIRE_LEN)
-        write_varint((values.size.to_u64) * 8_u64)
-        values.each { |v| IO::ByteFormat::LittleEndian.encode(v, @io) }
-      end
-
-      def write_raw_varint(value : UInt64) : Nil
-        write_varint(value)
+        write_string_field(field_num, str, emit_empty: true)
       end
     end
 
-    # Protobuf v3 wire reader extending `Querious::Flight::Protobuf::Reader` with
-    # fixed64, sfixed64, fixed32, IEEE 754 double, bool, ZigZag sint32/sint64,
-    # and packed repeated field readers.
-    class WireReader < Querious::Flight::Protobuf::Reader
-      def read_fixed64 : UInt64
-        ensure_remaining(8)
-        IO::ByteFormat::LittleEndian.decode(UInt64, @io)
-      end
-
-      def read_sfixed64 : Int64
-        ensure_remaining(8)
-        IO::ByteFormat::LittleEndian.decode(Int64, @io)
-      end
-
-      def read_double : Float64
-        ensure_remaining(8)
-        IO::ByteFormat::LittleEndian.decode(Float64, @io)
-      end
-
-      def read_fixed32 : UInt32
-        ensure_remaining(4)
-        IO::ByteFormat::LittleEndian.decode(UInt32, @io)
-      end
-
-      def read_bool : Bool
-        read_varint != 0_u64
-      end
-
-      def read_int64 : Int64
-        read_varint.to_i64!
-      end
-
-      def read_int32 : Int32
-        read_varint.to_i32!
-      end
-
-      def read_uint32 : UInt32
-        read_varint.to_u32!
-      end
-
-      # Decodes a Protobuf ZigZag-encoded `sint32` (essential for OTLP
-      # `ExponentialHistogramDataPoint.scale` and `Buckets.offset`).
-      def read_sint32 : Int32
-        v = read_varint.to_u32!
-        ((v >> 1).to_i32!) ^ -((v & 1_u32).to_i32!)
-      end
-
-      # Decodes a Protobuf ZigZag-encoded `sint64`.
-      def read_sint64 : Int64
-        v = read_varint
-        ((v >> 1).to_i64!) ^ -((v & 1_u64).to_i64!)
-      end
-
-      def read_packed_uint64s(out_arr : Array(UInt64)) : Nil
-        sub = WireReader.new(read_bytes)
-        while sub.remaining?
-          out_arr << sub.read_varint
-        end
-      end
-
-      def read_packed_int64s(out_arr : Array(Int64)) : Nil
-        sub = WireReader.new(read_bytes)
-        while sub.remaining?
-          out_arr << sub.read_int64
-        end
-      end
-
-      def read_packed_int32s(out_arr : Array(Int32)) : Nil
-        sub = WireReader.new(read_bytes)
-        while sub.remaining?
-          out_arr << sub.read_int32
-        end
-      end
-
-      def read_packed_fixed64s(out_arr : Array(UInt64)) : Nil
-        sub = WireReader.new(read_bytes)
-        while sub.remaining?
-          out_arr << sub.read_fixed64
-        end
-      end
-
-      def read_packed_doubles(out_arr : Array(Float64)) : Nil
-        sub = WireReader.new(read_bytes)
-        while sub.remaining?
-          out_arr << sub.read_double
-        end
-      end
-
-      def remaining? : Bool
-        @io.pos < @len
-      end
-
-      private def ensure_remaining(n : Int32) : Nil
-        if @io.pos + n > @len
-          raise Querious::Error.new("Unexpected EOF in Protobuf fixed field (need #{n} bytes)")
-        end
-      end
-    end
+    # Backwards-compatible Protobuf v3 wire reader alias delegating directly to `::Protobuf::Reader`.
+    alias WireReader = ::Protobuf::Reader
 
     # Official OpenTelemetry OTLP v1/v2 Protobuf & JSON wire codecs for:
     # - `ExportLogsServiceRequest` (`opentelemetry.proto.collector.logs.v1`)
@@ -724,42 +499,12 @@ module Querious
 
       # Encodes an OTLP `Export*ServiceResponse` protobuf message with optional `partial_success`.
       def encode_export_response(partial_success : ExportPartialSuccess? = nil) : Bytes
-        w = WireWriter.new
-        if ps = partial_success
-          unless ps.empty?
-            pw = WireWriter.new
-            pw.write_varint_field(1, ps.rejected_count) if ps.rejected_count > 0
-            pw.write_string_field(2, ps.error_message) unless ps.error_message.empty?
-            w.write_message_field(1, pw.to_slice)
-          end
-        end
-        w.to_slice
+        ::OTLP::Protobuf.encode_export_response(:traces, partial_success)
       end
 
       # Encodes an OTLP/JSON `Export*ServiceResponse` payload with signal-specific `partialSuccess` keys.
       def encode_export_response_json(signal : Symbol, partial_success : ExportPartialSuccess? = nil) : String
-        return "{}" unless partial_success && !partial_success.empty?
-        rejected_key = case signal
-                       when :traces   then "rejectedSpans"
-                       when :metrics  then "rejectedDataPoints"
-                       when :logs     then "rejectedLogRecords"
-                       when :profiles then "rejectedProfiles"
-                       else                "rejectedCount"
-                       end
-        JSON.build do |json|
-          json.object do
-            json.field "partialSuccess" do
-              json.object do
-                if partial_success.rejected_count > 0
-                  json.field rejected_key, partial_success.rejected_count.to_s
-                end
-                unless partial_success.error_message.empty?
-                  json.field "errorMessage", partial_success.error_message
-                end
-              end
-            end
-          end
-        end
+        ::OTLP::JSON.encode_export_response(signal, partial_success)
       end
 
       # ------------------------------------------------------------------
@@ -767,14 +512,46 @@ module Querious
       # ------------------------------------------------------------------
 
       def encode_logs(records : Array(OtelLogRecord)) : Bytes
-        w = WireWriter.new
-        return w.to_slice if records.empty?
+        return Bytes.empty if records.empty?
 
         grouped = group_by_service(records, &.service_name)
-        grouped.each do |service_name, svc_records|
-          w.write_message_field(1, encode_resource_logs(service_name, svc_records))
+        resource_logs = grouped.map do |service_name, svc_records|
+          first = svc_records[0]
+          res = build_otlp_resource(service_name, first.resource_attributes_json)
+          scope = build_otlp_scope(first.scope_name, first.scope_version)
+          otlp_records = svc_records.map do |rec|
+            body = if rec.body_type != "empty" && (!rec.body.empty? || !rec.body_json.empty?)
+                     if !rec.body_json.empty? && rec.body_type != "string"
+                       begin
+                         json_to_otlp_any(JSON.parse(rec.body_json))
+                       rescue JSON::ParseException
+                         ::OTLP::AnyValue.new(rec.body)
+                       end
+                     else
+                       ::OTLP::AnyValue.new(rec.body)
+                     end
+                   end
+            ::OTLP::LogRecord.new(
+              time_unix_nano: rec.time_unix_nano.to_u64!,
+              observed_time_unix_nano: rec.observed_time_unix_nano.to_u64!,
+              severity_number: ::OTLP::SeverityNumber.from_value?(rec.severity_number) || ::OTLP::SeverityNumber::Unspecified,
+              severity_text: rec.severity_text,
+              body: body,
+              attributes: json_attrs_to_otlp_kvs(rec.attributes_json),
+              dropped_attributes_count: rec.dropped_attributes_count,
+              flags: rec.trace_flags,
+              trace_id: rec.trace_id.empty? ? Bytes.empty : hex_to_bytes(rec.trace_id),
+              span_id: rec.span_id.empty? ? Bytes.empty : hex_to_bytes(rec.span_id),
+              event_name: rec.event_name,
+            )
+          end
+          ::OTLP::ResourceLogs.new(
+            resource: res,
+            scope_logs: [::OTLP::ScopeLogs.new(scope: scope, log_records: otlp_records, schema_url: first.schema_url)],
+            schema_url: first.schema_url,
+          )
         end
-        w.to_slice
+        ::OTLP::Protobuf.encode_logs(::OTLP::LogsData.new(resource_logs))
       end
 
       def decode_logs(bytes : Bytes, tenant_id : String = "default") : Array(OtelLogRecord)
@@ -783,12 +560,9 @@ module Querious
         records = Array(OtelLogRecord).new(est)
 
         with_decode_scratch do |scratch|
-          cur = ProtoCursor.new(bytes)
-          while cur.remaining?
-            tag = cur.read_varint
-            fn = (tag >> 3).to_i32
-            wt = (tag & 0x07_u64).to_i32
-            if fn == 1 && wt == Querious::Flight::Protobuf::WIRE_LEN
+          cur = ::Protobuf::SliceReader.new(bytes)
+          cur.each_field do |fn, wt|
+            if fn == 1 && wt == ::Protobuf::WIRE_LEN
               decode_resource_logs_fast(cur.read_slice, records, tenant_id, scratch)
             else
               cur.skip(wt)
@@ -800,54 +574,41 @@ module Querious
 
       def decode_logs_json(payload : String | Bytes, tenant_id : String = "default") : Array(OtelLogRecord)
         str = payload.is_a?(String) ? payload : String.new(payload)
+        return [] of OtelLogRecord if str.blank?
+
+        data = ::OTLP::JSON.decode_logs(str)
         records = [] of OtelLogRecord
-        return records if str.blank?
 
-        root = JSON.parse(str)
-        resource_logs = root["resourceLogs"]?.try(&.as_a?)
-        return records unless resource_logs
+        data.resource_logs.each do |rl|
+          service_name, res_attrs_json = otlp_resource_to_service_and_json(rl.resource)
+          rl_schema_url = rl.schema_url
 
-        resource_logs.each do |rl|
-          service_name, res_attrs_json = extract_resource_json(rl["resource"]?)
-          rl_schema_url = rl["schemaUrl"]?.try(&.as_s?) || ""
-          scope_logs = rl["scopeLogs"]?.try(&.as_a?)
-          next unless scope_logs
+          rl.scope_logs.each do |sl|
+            scope_name = sl.scope.try(&.name) || ""
+            scope_ver = sl.scope.try(&.version) || ""
+            sl_schema_url = sl.schema_url.empty? ? rl_schema_url : sl.schema_url
 
-          scope_logs.each do |sl|
-            scope_name, scope_ver, _scope_attrs = extract_scope_json(sl["scope"]?)
-            sl_schema_url = sl["schemaUrl"]?.try(&.as_s?) || rl_schema_url
-            log_records = sl["logRecords"]?.try(&.as_a?)
-            next unless log_records
-
-            log_records.each do |lr|
-              raw_time_ns = parse_json_i64(lr["timeUnixNano"]?)
-              observed_ns = parse_json_i64(lr["observedTimeUnixNano"]?)
+            sl.log_records.each do |lr|
+              raw_time_ns = lr.time_unix_nano.to_i64!
+              observed_ns = lr.observed_time_unix_nano.to_i64!
               time_ns = raw_time_ns != 0_i64 ? raw_time_ns : observed_ns
-              sev_num = parse_severity_number_json(lr["severityNumber"]?)
-              sev_text = lr["severityText"]?.try(&.as_s?) || ""
-              body_type, body_str, body_json = parse_structured_any_value_json(lr["body"]?)
-              trace_id = lr["traceId"]?.try(&.as_s?) || ""
-              span_id = lr["spanId"]?.try(&.as_s?) || ""
-              trace_flags = parse_json_u32(lr["flags"]?)
-              dropped_attrs = parse_json_u32(lr["droppedAttributesCount"]?)
-              event_name = lr["eventName"]?.try(&.as_s?) || ""
-              attrs = parse_attributes_json(lr["attributes"]?)
+              body_type, body_str, body_json = otlp_any_to_body(lr.body)
 
               records << OtelLogRecord.new(
                 time_unix_nano: time_ns,
-                severity_number: sev_num,
-                severity_text: sev_text,
+                severity_number: lr.severity_number.value,
+                severity_text: lr.severity_text,
                 service_name: service_name,
                 body: body_str,
-                trace_id: trace_id,
-                span_id: span_id,
-                attributes_json: attrs,
+                trace_id: lr.trace_id_hex,
+                span_id: lr.span_id_hex,
+                attributes_json: otlp_kvs_to_json(lr.attributes),
                 observed_time_unix_nano: observed_ns,
                 body_type: body_type,
                 body_json: body_json,
-                event_name: event_name,
-                trace_flags: trace_flags,
-                dropped_attributes_count: dropped_attrs,
+                event_name: lr.event_name,
+                trace_flags: lr.flags,
+                dropped_attributes_count: lr.dropped_attributes_count,
                 schema_url: sl_schema_url,
                 resource_attributes_json: res_attrs_json,
                 scope_name: scope_name,
@@ -866,14 +627,71 @@ module Querious
       # ------------------------------------------------------------------
 
       def encode_metrics(points : Array(OtelMetricPoint)) : Bytes
-        w = WireWriter.new
-        return w.to_slice if points.empty?
+        return Bytes.empty if points.empty?
 
         grouped = group_by_service(points, &.service_name)
-        grouped.each do |service_name, svc_points|
-          w.write_message_field(1, encode_resource_metrics(service_name, svc_points))
+        resource_metrics = grouped.map do |service_name, svc_points|
+          first = svc_points[0]
+          res = build_otlp_resource(service_name, first.resource_attributes_json)
+          scope = build_otlp_scope(first.scope_name, first.scope_version)
+
+          metric_groups = {} of {String, String, String} => Array(OtelMetricPoint)
+          svc_points.each do |pt|
+            key = {pt.name, pt.metric_type.downcase, pt.unit}
+            list = metric_groups[key]?
+            if list
+              list << pt
+            else
+              metric_groups[key] = [pt]
+            end
+          end
+
+          otlp_metrics = metric_groups.map do |(name, mtype, unit), mpoints|
+            mfirst = mpoints[0]
+            temp_val = mfirst.aggregation_temporality > 0 ? mfirst.aggregation_temporality : AGGREGATION_TEMPORALITY_CUMULATIVE
+            temp = ::OTLP::AggregationTemporality.from_value?(temp_val) || ::OTLP::AggregationTemporality::Cumulative
+            metric_data : ::OTLP::MetricData = case mtype
+            when "sum", "counter"
+              ::OTLP::Sum.new(
+                data_points: mpoints.map { |pt| build_otlp_number_dp(pt) },
+                aggregation_temporality: temp,
+                is_monotonic: mfirst.is_monotonic? || mtype == "counter",
+              )
+            when "histogram"
+              ::OTLP::Histogram.new(
+                data_points: mpoints.map { |pt| build_otlp_histogram_dp(pt) },
+                aggregation_temporality: temp,
+              )
+            when "exponential_histogram"
+              ::OTLP::ExponentialHistogram.new(
+                data_points: mpoints.map { |pt| build_otlp_exp_histogram_dp(pt) },
+                aggregation_temporality: temp,
+              )
+            when "summary"
+              ::OTLP::Summary.new(
+                data_points: mpoints.map { |pt| build_otlp_summary_dp(pt) },
+              )
+            else
+              ::OTLP::Gauge.new(
+                data_points: mpoints.map { |pt| build_otlp_number_dp(pt) },
+              )
+            end
+            ::OTLP::Metric.new(
+              name: name,
+              description: mfirst.description,
+              unit: unit,
+              data: metric_data,
+              metadata: json_attrs_to_otlp_kvs(mfirst.metadata_json),
+            )
+          end
+
+          ::OTLP::ResourceMetrics.new(
+            resource: res,
+            scope_metrics: [::OTLP::ScopeMetrics.new(scope: scope, metrics: otlp_metrics, schema_url: first.schema_url)],
+            schema_url: first.schema_url,
+          )
         end
-        w.to_slice
+        ::OTLP::Protobuf.encode_metrics(::OTLP::MetricsData.new(resource_metrics))
       end
 
       def decode_metrics(bytes : Bytes, tenant_id : String = "default") : Array(OtelMetricPoint)
@@ -882,12 +700,9 @@ module Querious
         points = Array(OtelMetricPoint).new(est)
 
         with_decode_scratch do |scratch|
-          cur = ProtoCursor.new(bytes)
-          while cur.remaining?
-            tag = cur.read_varint
-            fn = (tag >> 3).to_i32
-            wt = (tag & 0x07_u64).to_i32
-            if fn == 1 && wt == Querious::Flight::Protobuf::WIRE_LEN
+          cur = ::Protobuf::SliceReader.new(bytes)
+          cur.each_field do |fn, wt|
+            if fn == 1 && wt == ::Protobuf::WIRE_LEN
               decode_resource_metrics_fast(cur.read_slice, points, tenant_id, scratch)
             else
               cur.skip(wt)
@@ -899,61 +714,165 @@ module Querious
 
       def decode_metrics_json(payload : String | Bytes, tenant_id : String = "default") : Array(OtelMetricPoint)
         str = payload.is_a?(String) ? payload : String.new(payload)
+        return [] of OtelMetricPoint if str.blank?
+
+        data = ::OTLP::JSON.decode_metrics(str)
         points = [] of OtelMetricPoint
-        return points if str.blank?
 
-        root = JSON.parse(str)
-        resource_metrics = root["resourceMetrics"]?.try(&.as_a?)
-        return points unless resource_metrics
-
-        resource_metrics.each do |rm|
-          service_name, res_attrs_json = extract_resource_json(rm["resource"]?)
+        data.resource_metrics.each do |rm|
+          service_name, res_attrs_json = otlp_resource_to_service_and_json(rm.resource)
           res_id = SeriesIdentity.compute_resource_id(res_attrs_json)
-          rm_schema_url = rm["schemaUrl"]?.try(&.as_s?) || ""
-          scope_metrics = rm["scopeMetrics"]?.try(&.as_a?)
-          next unless scope_metrics
+          rm_schema_url = rm.schema_url
 
-          scope_metrics.each do |sm|
-            scope_name, scope_ver, _scope_attrs = extract_scope_json(sm["scope"]?)
-            sm_schema_url = sm["schemaUrl"]?.try(&.as_s?) || rm_schema_url
-            metrics = sm["metrics"]?.try(&.as_a?)
-            next unless metrics
+          rm.scope_metrics.each do |sm|
+            scope_name = sm.scope.try(&.name) || ""
+            scope_ver = sm.scope.try(&.version) || ""
+            sm_schema_url = sm.schema_url.empty? ? rm_schema_url : sm.schema_url
 
-            metrics.each do |m|
-              name = m["name"]?.try(&.as_s?) || ""
-              desc = m["description"]?.try(&.as_s?) || ""
-              unit = m["unit"]?.try(&.as_s?) || ""
-              meta_json = parse_attributes_json(m["metadata"]?)
-
-              if gauge = m["gauge"]?
-                decode_number_data_points_json(
-                  gauge["dataPoints"]?, service_name, name, "gauge", unit, desc, meta_json,
-                  0, false, res_attrs_json, res_id, scope_name, scope_ver, sm_schema_url, tenant_id, points
-                )
-              elsif sum = m["sum"]?
-                temp = parse_temporality_json(sum["aggregationTemporality"]?)
-                mono = sum["isMonotonic"]?.try(&.as_bool?) || false
-                decode_number_data_points_json(
-                  sum["dataPoints"]?, service_name, name, "sum", unit, desc, meta_json,
-                  temp, mono, res_attrs_json, res_id, scope_name, scope_ver, sm_schema_url, tenant_id, points
-                )
-              elsif hist = m["histogram"]?
-                temp = parse_temporality_json(hist["aggregationTemporality"]?)
-                decode_histogram_data_points_json(
-                  hist["dataPoints"]?, service_name, name, unit, desc, meta_json, temp,
-                  res_attrs_json, res_id, scope_name, scope_ver, sm_schema_url, tenant_id, points
-                )
-              elsif ehist = m["exponentialHistogram"]?
-                temp = parse_temporality_json(ehist["aggregationTemporality"]?)
-                decode_exp_histogram_data_points_json(
-                  ehist["dataPoints"]?, service_name, name, unit, desc, meta_json, temp,
-                  res_attrs_json, res_id, scope_name, scope_ver, sm_schema_url, tenant_id, points
-                )
-              elsif summary = m["summary"]?
-                decode_summary_data_points_json(
-                  summary["dataPoints"]?, service_name, name, unit, desc, meta_json,
-                  res_attrs_json, res_id, scope_name, scope_ver, sm_schema_url, tenant_id, points
-                )
+            sm.metrics.each do |m|
+              meta_json = otlp_kvs_to_json(m.metadata)
+              case md = m.data
+              when ::OTLP::Gauge
+                md.data_points.each do |dp|
+                  points << OtelMetricPoint.new(
+                    time_unix_nano: dp.time_unix_nano.to_i64!,
+                    service_name: service_name,
+                    name: m.name,
+                    metric_type: "gauge",
+                    value: dp.value.to_f64,
+                    unit: m.unit,
+                    attributes_json: otlp_kvs_to_json(dp.attributes),
+                    start_time_unix_nano: dp.start_time_unix_nano.to_i64!,
+                    aggregation_temporality: 0,
+                    is_monotonic: false,
+                    flags: dp.flags,
+                    description: m.description,
+                    metadata_json: meta_json,
+                    exemplars: convert_otlp_exemplars(dp.exemplars),
+                    resource_attributes_json: res_attrs_json,
+                    resource_id: res_id,
+                    scope_name: scope_name,
+                    scope_version: scope_ver,
+                    schema_url: sm_schema_url,
+                    tenant_id: tenant_id,
+                  )
+                end
+              when ::OTLP::Sum
+                md.data_points.each do |dp|
+                  points << OtelMetricPoint.new(
+                    time_unix_nano: dp.time_unix_nano.to_i64!,
+                    service_name: service_name,
+                    name: m.name,
+                    metric_type: "sum",
+                    value: dp.value.to_f64,
+                    unit: m.unit,
+                    attributes_json: otlp_kvs_to_json(dp.attributes),
+                    start_time_unix_nano: dp.start_time_unix_nano.to_i64!,
+                    aggregation_temporality: md.aggregation_temporality.value,
+                    is_monotonic: md.is_monotonic?,
+                    flags: dp.flags,
+                    description: m.description,
+                    metadata_json: meta_json,
+                    exemplars: convert_otlp_exemplars(dp.exemplars),
+                    resource_attributes_json: res_attrs_json,
+                    resource_id: res_id,
+                    scope_name: scope_name,
+                    scope_version: scope_ver,
+                    schema_url: sm_schema_url,
+                    tenant_id: tenant_id,
+                  )
+                end
+              when ::OTLP::Histogram
+                md.data_points.each do |dp|
+                  points << OtelMetricPoint.new(
+                    time_unix_nano: dp.time_unix_nano.to_i64!,
+                    service_name: service_name,
+                    name: m.name,
+                    metric_type: "histogram",
+                    value: dp.sum || dp.count.to_f64,
+                    unit: m.unit,
+                    attributes_json: otlp_kvs_to_json(dp.attributes),
+                    start_time_unix_nano: dp.start_time_unix_nano.to_i64!,
+                    aggregation_temporality: md.aggregation_temporality.value,
+                    flags: dp.flags,
+                    description: m.description,
+                    metadata_json: meta_json,
+                    count: dp.count,
+                    sum: dp.sum,
+                    min: dp.min,
+                    max: dp.max,
+                    bucket_counts: dp.bucket_counts,
+                    explicit_bounds: dp.explicit_bounds,
+                    exemplars: convert_otlp_exemplars(dp.exemplars),
+                    resource_attributes_json: res_attrs_json,
+                    resource_id: res_id,
+                    scope_name: scope_name,
+                    scope_version: scope_ver,
+                    schema_url: sm_schema_url,
+                    tenant_id: tenant_id,
+                  )
+                end
+              when ::OTLP::ExponentialHistogram
+                md.data_points.each do |dp|
+                  points << OtelMetricPoint.new(
+                    time_unix_nano: dp.time_unix_nano.to_i64!,
+                    service_name: service_name,
+                    name: m.name,
+                    metric_type: "exponential_histogram",
+                    value: dp.sum || dp.count.to_f64,
+                    unit: m.unit,
+                    attributes_json: otlp_kvs_to_json(dp.attributes),
+                    start_time_unix_nano: dp.start_time_unix_nano.to_i64!,
+                    aggregation_temporality: md.aggregation_temporality.value,
+                    flags: dp.flags,
+                    description: m.description,
+                    metadata_json: meta_json,
+                    count: dp.count,
+                    sum: dp.sum,
+                    min: dp.min,
+                    max: dp.max,
+                    scale: dp.scale,
+                    zero_count: dp.zero_count,
+                    zero_threshold: dp.zero_threshold,
+                    positive_offset: dp.positive.offset,
+                    positive_bucket_counts: dp.positive.bucket_counts,
+                    negative_offset: dp.negative.offset,
+                    negative_bucket_counts: dp.negative.bucket_counts,
+                    exemplars: convert_otlp_exemplars(dp.exemplars),
+                    resource_attributes_json: res_attrs_json,
+                    resource_id: res_id,
+                    scope_name: scope_name,
+                    scope_version: scope_ver,
+                    schema_url: sm_schema_url,
+                    tenant_id: tenant_id,
+                  )
+                end
+              when ::OTLP::Summary
+                md.data_points.each do |dp|
+                  qvs = dp.quantile_values.map { |qv| OtelSummaryQuantile.new(qv.quantile, qv.value) }
+                  points << OtelMetricPoint.new(
+                    time_unix_nano: dp.time_unix_nano.to_i64!,
+                    service_name: service_name,
+                    name: m.name,
+                    metric_type: "summary",
+                    value: dp.sum,
+                    unit: m.unit,
+                    attributes_json: otlp_kvs_to_json(dp.attributes),
+                    start_time_unix_nano: dp.start_time_unix_nano.to_i64!,
+                    flags: dp.flags,
+                    description: m.description,
+                    metadata_json: meta_json,
+                    count: dp.count,
+                    sum: dp.sum,
+                    quantile_values: qvs,
+                    resource_attributes_json: res_attrs_json,
+                    resource_id: res_id,
+                    scope_name: scope_name,
+                    scope_version: scope_ver,
+                    schema_url: sm_schema_url,
+                    tenant_id: tenant_id,
+                  )
+                end
               end
             end
           end
@@ -1013,7 +932,7 @@ module Querious
         MAX_CACHED_ATTR_LEN  =    512
         MAX_ATTR_ARENA_BYTES = 65_536
 
-        @fw : Querious::Flight::Protobuf::FastWriter
+        @fw : ::Protobuf::FastWriter
         getter unescape_buf : NativeByteBuffer
         getter attr_arena : NativeByteBuffer
         getter attr_cache_keys : Slice(String?)
@@ -1024,7 +943,7 @@ module Querious
         getter run_ends : Array(Int32)
 
         def initialize
-          @fw = Querious::Flight::Protobuf::FastWriter.new_native(DEFAULT_FW_CAP)
+          @fw = ::Protobuf::FastWriter.new_native(DEFAULT_FW_CAP)
           @unescape_buf = NativeByteBuffer.new(256)
           @attr_arena = NativeByteBuffer.new(8192)
           @attr_cache_keys = Slice(String?).new(ATTR_CACHE_SIZE, nil)
@@ -1040,8 +959,8 @@ module Querious
         end
 
         @[AlwaysInline]
-        def writer_ref : Querious::Flight::Protobuf::FastWriterRef
-          Querious::Flight::Protobuf::FastWriterRef.new(pointerof(@fw))
+        def writer_ref : ::Protobuf::FastWriterRef
+          ::Protobuf::FastWriterRef.new(pointerof(@fw))
         end
 
         @[AlwaysInline]
@@ -1052,7 +971,7 @@ module Querious
         def reset : Nil
           if @fw.cap > MAX_RETAINED_FW_CAP
             @fw.free
-            @fw = Querious::Flight::Protobuf::FastWriter.new_native(DEFAULT_FW_CAP)
+            @fw = ::Protobuf::FastWriter.new_native(DEFAULT_FW_CAP)
           else
             @fw.clear
           end
@@ -1095,7 +1014,7 @@ module Querious
         end
       end
 
-      @@encode_scratch_mutex = Mutex.new
+      @@encode_scratch_mutex = Sync::Mutex.new
       @@encode_scratch_pool = Array(TraceEncodeScratch).new(TraceEncodeScratch::MAX_POOLED_SCRATCHES)
 
       private def with_encode_scratch(& : TraceEncodeScratch -> T) : T forall T
@@ -1108,169 +1027,6 @@ module Querious
             if @@encode_scratch_pool.size < TraceEncodeScratch::MAX_POOLED_SCRATCHES
               @@encode_scratch_pool << scratch
             end
-          end
-        end
-      end
-
-      # Zero-allocation stack cursor over a raw protobuf byte slice.
-      private struct ProtoCursor
-        getter ptr : Pointer(UInt8)
-        getter len : Int32
-        property pos : Int32
-
-        def initialize(bytes : Bytes)
-          @ptr = bytes.to_unsafe
-          @len = bytes.size
-          @pos = 0
-        end
-
-        def initialize(@ptr : Pointer(UInt8), @len : Int32)
-          @pos = 0
-        end
-
-        @[AlwaysInline]
-        def remaining? : Bool
-          @pos < @len
-        end
-
-        @[AlwaysInline]
-        def read_varint : UInt64
-          raise Querious::Error.new("Unexpected EOF in Protobuf varint") if @pos >= @len
-          b0 = @ptr[@pos]
-          @pos += 1
-          return b0.to_u64 if (b0 & 0x80_u8) == 0_u8
-
-          res = (b0 & 0x7F_u8).to_u64
-          shift = 7
-          loop do
-            raise Querious::Error.new("Unexpected EOF in Protobuf varint") if @pos >= @len
-            b = @ptr[@pos]
-            @pos += 1
-            res |= ((b & 0x7F_u8).to_u64 << shift)
-            return res if (b & 0x80_u8) == 0_u8
-            shift += 7
-            raise Querious::Error.new("Protobuf varint overflow") if shift >= 64
-          end
-        end
-
-        @[AlwaysInline]
-        def read_int32 : Int32
-          read_varint.to_i32!
-        end
-
-        @[AlwaysInline]
-        def read_uint32 : UInt32
-          read_varint.to_u32!
-        end
-
-        @[AlwaysInline]
-        def read_int64 : Int64
-          read_varint.to_i64!
-        end
-
-        @[AlwaysInline]
-        def read_bool : Bool
-          read_varint != 0_u64
-        end
-
-        @[AlwaysInline]
-        def read_fixed64 : UInt64
-          raise Querious::Error.new("Unexpected EOF in Protobuf fixed64") if @pos + 8 > @len
-          v = 0_u64
-          Intrinsics.memcpy(pointerof(v).as(Void*), (@ptr + @pos).as(Void*), 8_u64, false)
-          @pos += 8
-          v
-        end
-
-        @[AlwaysInline]
-        def read_sint32 : Int32
-          v = read_varint.to_u32!
-          ((v >> 1).to_i32!) ^ -((v & 1_u32).to_i32!)
-        end
-
-        @[AlwaysInline]
-        def read_sfixed64 : Int64
-          read_fixed64.unsafe_as(Int64)
-        end
-
-        @[AlwaysInline]
-        def read_double : Float64
-          read_fixed64.unsafe_as(Float64)
-        end
-
-        @[AlwaysInline]
-        def read_fixed32 : UInt32
-          raise Querious::Error.new("Unexpected EOF in Protobuf fixed32") if @pos + 4 > @len
-          v = 0_u32
-          Intrinsics.memcpy(pointerof(v).as(Void*), (@ptr + @pos).as(Void*), 4_u64, false)
-          @pos += 4
-          v
-        end
-
-        def read_packed_fixed64s(out_arr : Array(UInt64)) : Nil
-          slice = read_slice
-          ptr = slice.to_unsafe
-          len = slice.size
-          pos = 0
-          while pos + 8 <= len
-            v = 0_u64
-            Intrinsics.memcpy(pointerof(v).as(Void*), (ptr + pos).as(Void*), 8_u64, false)
-            out_arr << v
-            pos += 8
-          end
-        end
-
-        def read_packed_doubles(out_arr : Array(Float64)) : Nil
-          slice = read_slice
-          ptr = slice.to_unsafe
-          len = slice.size
-          pos = 0
-          while pos + 8 <= len
-            v = 0_u64
-            Intrinsics.memcpy(pointerof(v).as(Void*), (ptr + pos).as(Void*), 8_u64, false)
-            out_arr << v.unsafe_as(Float64)
-            pos += 8
-          end
-        end
-
-        def read_packed_uint64s(out_arr : Array(UInt64)) : Nil
-          sub = ProtoCursor.new(read_slice)
-          while sub.remaining?
-            out_arr << sub.read_varint
-          end
-        end
-
-        @[AlwaysInline]
-        def read_slice : Bytes
-          n = read_varint.to_i32
-          raise Querious::Error.new("Unexpected EOF in Protobuf length-delimited field") if n < 0 || @pos + n > @len
-          slice = Bytes.new(@ptr + @pos, n)
-          @pos += n
-          slice
-        end
-
-        @[AlwaysInline]
-        def read_string : String
-          slice = read_slice
-          slice.empty? ? "" : String.new(slice)
-        end
-
-        def skip(wire_type : Int32) : Nil
-          case wire_type
-          when Querious::Flight::Protobuf::WIRE_VARINT
-            read_varint
-          when Querious::Flight::Protobuf::WIRE_FIXED64
-            raise Querious::Error.new("Unexpected EOF skipping fixed64") if @pos + 8 > @len
-            @pos += 8
-          when Querious::Flight::Protobuf::WIRE_LEN
-            n = read_varint.to_i32
-            raise Querious::Error.new("Unexpected EOF skipping length-delimited") if n < 0 || @pos + n > @len
-            @pos += n
-          when Querious::Flight::Protobuf::WIRE_FIXED32
-            raise Querious::Error.new("Unexpected EOF skipping fixed32") if @pos + 4 > @len
-            @pos += 4
-          else
-            raise Querious::Error.new("Unsupported Protobuf wire type: #{wire_type}")
           end
         end
       end
@@ -1419,7 +1175,7 @@ module Querious
         end
       end
 
-      @@decode_scratch_mutex = Mutex.new
+      @@decode_scratch_mutex = Sync::Mutex.new
       @@decode_scratch_pool = Array(TraceDecodeScratch).new(TraceDecodeScratch::MAX_POOLED_SCRATCHES)
 
       private def with_decode_scratch(& : TraceDecodeScratch -> T) : T forall T
@@ -1442,12 +1198,9 @@ module Querious
         spans = Array(OtelSpan).new(est)
 
         with_decode_scratch do |scratch|
-          cur = ProtoCursor.new(bytes)
-          while cur.remaining?
-            tag = cur.read_varint
-            fn = (tag >> 3).to_i32
-            wt = (tag & 0x07_u64).to_i32
-            if fn == 1 && wt == Querious::Flight::Protobuf::WIRE_LEN
+          cur = ::Protobuf::SliceReader.new(bytes)
+          cur.each_field do |fn, wt|
+            if fn == 1 && wt == ::Protobuf::WIRE_LEN
               decode_resource_spans_fast(cur.read_slice, spans, tenant_id, scratch)
             else
               cur.skip(wt)
@@ -1459,64 +1212,61 @@ module Querious
 
       def decode_traces_json(payload : String | Bytes, tenant_id : String = "default") : Array(OtelSpan)
         str = payload.is_a?(String) ? payload : String.new(payload)
+        return [] of OtelSpan if str.blank?
+
+        data = ::OTLP::JSON.decode_traces(str)
         spans = [] of OtelSpan
-        return spans if str.blank?
 
-        root = JSON.parse(str)
-        resource_spans = root["resourceSpans"]?.try(&.as_a?)
-        return spans unless resource_spans
+        data.resource_spans.each do |rs|
+          service_name, res_attrs_json = otlp_resource_to_service_and_json(rs.resource)
+          rs_schema_url = rs.schema_url
 
-        resource_spans.each do |rs|
-          service_name, res_attrs_json = extract_resource_json(rs["resource"]?)
-          rs_schema_url = rs["schemaUrl"]?.try(&.as_s?) || ""
-          scope_spans = rs["scopeSpans"]?.try(&.as_a?)
-          next unless scope_spans
+          rs.scope_spans.each do |ss|
+            scope_name = ss.scope.try(&.name) || ""
+            scope_ver = ss.scope.try(&.version) || ""
+            scope_attrs_json = ss.scope.try { |sc| otlp_kvs_to_json(sc.attributes) } || "{}"
+            ss_schema_url = ss.schema_url.empty? ? rs_schema_url : ss.schema_url
 
-          scope_spans.each do |ss|
-            scope_name, scope_ver, scope_attrs_json = extract_scope_json(ss["scope"]?)
-            ss_schema_url = ss["schemaUrl"]?.try(&.as_s?) || rs_schema_url
-            span_list = ss["spans"]?.try(&.as_a?)
-            next unless span_list
-
-            span_list.each do |sp|
-              start_ns = parse_json_i64(sp["startTimeUnixNano"]?)
-              end_ns = parse_json_i64(sp["endTimeUnixNano"]?)
-              trace_id = sp["traceId"]?.try(&.as_s?) || ""
-              span_id = sp["spanId"]?.try(&.as_s?) || ""
-              parent_span_id = sp["parentSpanId"]?.try(&.as_s?) || ""
-              trace_state = sp["traceState"]?.try(&.as_s?) || ""
-              name = sp["name"]?.try(&.as_s?) || ""
-              kind = parse_span_kind_json(sp["kind"]?)
-              status_code = parse_status_code_json(sp["status"]?)
-              status_msg = sp["status"]?.try { |s| s["message"]?.try(&.as_s?) } || ""
-              flags = parse_json_u32(sp["flags"]?)
-              dropped_attrs = parse_json_u32(sp["droppedAttributesCount"]?)
-              dropped_events = parse_json_u32(sp["droppedEventsCount"]?)
-              dropped_links = parse_json_u32(sp["droppedLinksCount"]?)
-              attrs = parse_attributes_json(sp["attributes"]?)
-              events = parse_span_events_json(sp["events"]?)
-              links = parse_span_links_json(sp["links"]?)
+            ss.spans.each do |sp|
+              events = sp.events.map do |ev|
+                OtelSpanEvent.new(
+                  time_unix_nano: ev.time_unix_nano.to_i64!,
+                  name: ev.name,
+                  attributes_json: otlp_kvs_to_json(ev.attributes),
+                  dropped_attributes_count: ev.dropped_attributes_count,
+                )
+              end
+              links = sp.links.map do |lk|
+                OtelSpanLink.new(
+                  trace_id: lk.trace_id_hex,
+                  span_id: lk.span_id_hex,
+                  trace_state: lk.trace_state,
+                  attributes_json: otlp_kvs_to_json(lk.attributes),
+                  dropped_attributes_count: lk.dropped_attributes_count,
+                  flags: lk.flags,
+                )
+              end
 
               spans << OtelSpan.new(
-                start_time_unix_nano: start_ns,
-                end_time_unix_nano: end_ns,
+                start_time_unix_nano: sp.start_time_unix_nano.to_i64!,
+                end_time_unix_nano: sp.end_time_unix_nano.to_i64!,
                 service_name: service_name,
-                trace_id: trace_id,
-                span_id: span_id,
-                parent_span_id: parent_span_id,
-                name: name,
-                status_code: status_code,
-                attributes_json: attrs,
-                status_message: status_msg,
-                trace_state: trace_state,
-                flags: flags,
-                kind: kind,
+                trace_id: sp.trace_id_hex,
+                span_id: sp.span_id_hex,
+                parent_span_id: sp.parent_span_id_hex,
+                name: sp.name,
+                status_code: sp.status.try(&.code.value) || 0,
+                attributes_json: otlp_kvs_to_json(sp.attributes),
+                status_message: sp.status.try(&.message) || "",
+                trace_state: sp.trace_state,
+                flags: sp.flags,
+                kind: sp.kind.value,
                 events: events,
                 links: links,
                 schema_url: ss_schema_url,
-                dropped_attributes_count: dropped_attrs,
-                dropped_events_count: dropped_events,
-                dropped_links_count: dropped_links,
+                dropped_attributes_count: sp.dropped_attributes_count,
+                dropped_events_count: sp.dropped_events_count,
+                dropped_links_count: sp.dropped_links_count,
                 resource_attributes_json: res_attrs_json,
                 scope_name: scope_name,
                 scope_version: scope_ver,
@@ -1531,6 +1281,203 @@ module Querious
       end
 
       # ------------------------------------------------------------------
+      # Shared `::OTLP` <-> `JSON::Any` / Flattened Row Conversion Helpers
+      # ------------------------------------------------------------------
+
+      def otlp_any_to_json(val : ::OTLP::AnyValue?) : JSON::Any
+        _kind, jv = otlp_any_to_json_typed(val)
+        jv
+      end
+
+      def otlp_any_to_json_typed(val : ::OTLP::AnyValue?) : {String, JSON::Any}
+        return {"empty", JSON::Any.new("")} unless val
+        case raw = val.raw
+        when Nil
+          {"empty", JSON::Any.new("")}
+        when String
+          {"string", JSON::Any.new(raw)}
+        when Bool
+          {"bool", JSON::Any.new(raw)}
+        when Int64
+          {"int", JSON::Any.new(raw)}
+        when Float64
+          {"double", JSON::Any.new(raw)}
+        when Bytes
+          {"bytes", JSON::Any.new(Base64.strict_encode(raw))}
+        when Array(::OTLP::AnyValue)
+          {"array", JSON::Any.new(raw.map { |e| otlp_any_to_json(e) })}
+        when Hash(String, ::OTLP::AnyValue)
+          h = {} of String => JSON::Any
+          raw.each { |k, v| h[k] = otlp_any_to_json(v) }
+          {"kvlist", JSON::Any.new(h)}
+        else
+          {"empty", JSON::Any.new("")}
+        end
+      end
+
+      def otlp_any_to_body(val : ::OTLP::AnyValue?) : {String, String, String}
+        kind, jv = otlp_any_to_json_typed(val)
+        return {"empty", "", ""} if kind == "empty"
+        {kind, any_to_string(jv), jv.to_json}
+      end
+
+      def json_to_otlp_any(val : JSON::Any) : ::OTLP::AnyValue
+        case raw = val.raw
+        when String
+          ::OTLP::AnyValue.new(raw)
+        when Bool
+          ::OTLP::AnyValue.new(raw)
+        when Int64
+          ::OTLP::AnyValue.new(raw)
+        when Float64
+          ::OTLP::AnyValue.new(raw)
+        when Array(JSON::Any)
+          ::OTLP::AnyValue.new(raw.map { |e| json_to_otlp_any(e) })
+        when Hash(String, JSON::Any)
+          h = {} of String => ::OTLP::AnyValue
+          raw.each { |k, v| h[k] = json_to_otlp_any(v) }
+          ::OTLP::AnyValue.new(h)
+        else
+          ::OTLP::AnyValue.new("")
+        end
+      end
+
+      def otlp_kvs_to_json(kvs : Array(::OTLP::KeyValue)) : String
+        return "{}" if kvs.empty?
+        h = {} of String => JSON::Any
+        kvs.each do |kv|
+          h[kv.key] = otlp_any_to_json(kv.value) unless kv.key.empty?
+        end
+        serialize_attributes(h)
+      end
+
+      def otlp_resource_to_service_and_json(res : ::OTLP::Resource?) : {String, String}
+        return {"", "{}"} unless res && !res.attributes.empty?
+        service_name = ""
+        h = {} of String => JSON::Any
+        res.attributes.each do |kv|
+          next if kv.key.empty?
+          v = otlp_any_to_json(kv.value)
+          h[kv.key] = v
+          service_name = any_to_string(v) if kv.key == "service.name"
+        end
+        {service_name, serialize_attributes(h)}
+      end
+
+      def json_attrs_to_otlp_kvs(attrs_json : String) : Array(::OTLP::KeyValue)
+        return [] of ::OTLP::KeyValue if attrs_json.empty? || attrs_json == "{}"
+        parsed = JSON.parse(attrs_json)
+        if obj = parsed.as_h?
+          kvs = Array(::OTLP::KeyValue).new(obj.size)
+          obj.each { |k, v| kvs << ::OTLP::KeyValue.new(k, json_to_otlp_any(v)) }
+          kvs
+        else
+          [] of ::OTLP::KeyValue
+        end
+      rescue JSON::ParseException
+        [] of ::OTLP::KeyValue
+      end
+
+      def build_otlp_resource(service_name : String, res_attrs_json : String = "{}") : ::OTLP::Resource?
+        kvs = json_attrs_to_otlp_kvs(res_attrs_json)
+        has_svc = kvs.any? { |kv| kv.key == "service.name" }
+        if !has_svc && !service_name.empty?
+          kvs << ::OTLP::KeyValue.new("service.name", service_name)
+        end
+        kvs.empty? ? nil : ::OTLP::Resource.new(attributes: kvs)
+      end
+
+      private def build_otlp_scope(name : String, version : String, attrs_json : String = "{}") : ::OTLP::InstrumentationScope?
+        kvs = json_attrs_to_otlp_kvs(attrs_json)
+        return nil if name.empty? && version.empty? && kvs.empty?
+        ::OTLP::InstrumentationScope.new(name: name, version: version, attributes: kvs)
+      end
+
+      private def convert_otlp_exemplars(exemplars : Array(::OTLP::Exemplar)) : Array(OtelExemplar)
+        return EMPTY_EXEMPLARS if exemplars.empty?
+        exemplars.map do |ex|
+          OtelExemplar.new(
+            time_unix_nano: ex.time_unix_nano.to_i64!,
+            value: ex.value.to_f64,
+            trace_id: ex.trace_id_hex,
+            span_id: ex.span_id_hex,
+            filtered_attributes_json: otlp_kvs_to_json(ex.filtered_attributes),
+          )
+        end
+      end
+
+      private def build_otlp_exemplars(exemplars : Array(OtelExemplar)) : Array(::OTLP::Exemplar)
+        return [] of ::OTLP::Exemplar if exemplars.empty?
+        exemplars.map do |ex|
+          ::OTLP::Exemplar.new(
+            filtered_attributes: json_attrs_to_otlp_kvs(ex.filtered_attributes_json),
+            time_unix_nano: ex.time_unix_nano.to_u64!,
+            value: ex.value,
+            span_id: ex.span_id.empty? ? Bytes.empty : hex_to_bytes(ex.span_id),
+            trace_id: ex.trace_id.empty? ? Bytes.empty : hex_to_bytes(ex.trace_id),
+          )
+        end
+      end
+
+      private def build_otlp_number_dp(pt : OtelMetricPoint) : ::OTLP::NumberDataPoint
+        ::OTLP::NumberDataPoint.new(
+          attributes: json_attrs_to_otlp_kvs(pt.attributes_json),
+          start_time_unix_nano: pt.start_time_unix_nano.to_u64!,
+          time_unix_nano: pt.time_unix_nano.to_u64!,
+          value: pt.value,
+          exemplars: build_otlp_exemplars(pt.exemplars),
+          flags: pt.flags,
+        )
+      end
+
+      private def build_otlp_histogram_dp(pt : OtelMetricPoint) : ::OTLP::HistogramDataPoint
+        ::OTLP::HistogramDataPoint.new(
+          attributes: json_attrs_to_otlp_kvs(pt.attributes_json),
+          start_time_unix_nano: pt.start_time_unix_nano.to_u64!,
+          time_unix_nano: pt.time_unix_nano.to_u64!,
+          count: pt.count || 0_u64,
+          sum: pt.sum,
+          bucket_counts: pt.bucket_counts,
+          explicit_bounds: pt.explicit_bounds,
+          exemplars: build_otlp_exemplars(pt.exemplars),
+          flags: pt.flags,
+          min: pt.min,
+          max: pt.max,
+        )
+      end
+
+      private def build_otlp_exp_histogram_dp(pt : OtelMetricPoint) : ::OTLP::ExponentialHistogramDataPoint
+        ::OTLP::ExponentialHistogramDataPoint.new(
+          attributes: json_attrs_to_otlp_kvs(pt.attributes_json),
+          start_time_unix_nano: pt.start_time_unix_nano.to_u64!,
+          time_unix_nano: pt.time_unix_nano.to_u64!,
+          count: pt.count || 0_u64,
+          sum: pt.sum,
+          scale: pt.scale || 0,
+          zero_count: pt.zero_count || 0_u64,
+          positive: ::OTLP::ExponentialHistogramBuckets.new(pt.positive_offset || 0, pt.positive_bucket_counts),
+          negative: ::OTLP::ExponentialHistogramBuckets.new(pt.negative_offset || 0, pt.negative_bucket_counts),
+          flags: pt.flags,
+          exemplars: build_otlp_exemplars(pt.exemplars),
+          min: pt.min,
+          max: pt.max,
+          zero_threshold: pt.zero_threshold || 0.0,
+        )
+      end
+
+      private def build_otlp_summary_dp(pt : OtelMetricPoint) : ::OTLP::SummaryDataPoint
+        ::OTLP::SummaryDataPoint.new(
+          attributes: json_attrs_to_otlp_kvs(pt.attributes_json),
+          start_time_unix_nano: pt.start_time_unix_nano.to_u64!,
+          time_unix_nano: pt.time_unix_nano.to_u64!,
+          count: pt.count || 0_u64,
+          sum: pt.sum || 0.0,
+          quantile_values: pt.quantile_values.map { |qv| ::OTLP::QuantileValue.new(qv.quantile, qv.value) },
+          flags: pt.flags,
+        )
+      end
+
+      # ------------------------------------------------------------------
       # Shared Protobuf Helpers (also usable by ProfilesCodec)
       # ------------------------------------------------------------------
 
@@ -1539,7 +1486,7 @@ module Querious
         attrs = {} of String => JSON::Any
         r = WireReader.new(bytes)
         r.each_field do |fn, wt|
-          if fn == 1 && wt == Querious::Flight::Protobuf::WIRE_LEN
+          if fn == 1 && wt == ::Protobuf::WIRE_LEN
             k, v = decode_key_value(r.read_bytes)
             unless k.empty?
               attrs[k] = v
@@ -1613,7 +1560,7 @@ module Querious
             arr = [] of JSON::Any
             ar = WireReader.new(r.read_bytes)
             ar.each_field do |afn, awt|
-              if afn == 1 && awt == Querious::Flight::Protobuf::WIRE_LEN
+              if afn == 1 && awt == ::Protobuf::WIRE_LEN
                 arr << decode_any_value(ar.read_bytes)
               else
                 ar.skip(awt)
@@ -1625,7 +1572,7 @@ module Querious
             h = {} of String => JSON::Any
             kr = WireReader.new(r.read_bytes)
             kr.each_field do |kfn, kwt|
-              if kfn == 1 && kwt == Querious::Flight::Protobuf::WIRE_LEN
+              if kfn == 1 && kwt == ::Protobuf::WIRE_LEN
                 k, v = decode_key_value(kr.read_bytes)
                 h[k] = v
               else
@@ -1657,11 +1604,11 @@ module Querious
         when String
           w.write_string_field_always(1, raw)
         when Bool
-          w.write_bool_field(2, raw, emit_false: true)
+          w.write_bool_field(2, raw, emit_default: true)
         when Int64
           w.write_varint_field_always(3, raw)
         when Float64
-          w.write_double_field(4, raw, emit_zero: true)
+          w.write_double_field(4, raw, emit_default: true)
         when Array(JSON::Any)
           aw = WireWriter.new
           raw.each { |elem| aw.write_message_field(1, encode_any_value(elem)) }
@@ -1803,120 +1750,20 @@ module Querious
         grouped
       end
 
-      private def encode_resource(service_name : String, resource_attrs_json : String = "{}") : Bytes
-        w = WireWriter.new
-        has_svc = false
-        unless resource_attrs_json.empty? || resource_attrs_json == "{}"
-          begin
-            if h = JSON.parse(resource_attrs_json).as_h?
-              h.each do |k, v|
-                has_svc = true if k == "service.name"
-                w.write_message_field(1, encode_key_value(k, v))
-              end
-            end
-          rescue JSON::ParseException
-          end
-        end
-        if !has_svc && !service_name.empty?
-          w.write_message_field(1, encode_kv_string("service.name", service_name))
-        end
-        w.to_slice
-      end
-
-      private def encode_scope(name : String, version : String, attrs_json : String = "{}") : Bytes
-        w = WireWriter.new
-        w.write_string_field(1, name)
-        w.write_string_field(2, version)
-        encode_attributes_json_fields(w, 3, attrs_json)
-        w.to_slice
-      end
-
-      private def encode_kv_string(key : String, val : String) : Bytes
-        w = WireWriter.new
-        w.write_string_field(1, key)
-        av = WireWriter.new
-        av.write_string_field_always(1, val)
-        w.write_message_field(2, av.to_slice)
-        w.to_slice
-      end
-
-      private def encode_attributes_json_fields(writer : WireWriter, field_num : Int32, attributes_json : String) : Nil
-        return if attributes_json.empty? || attributes_json == "{}"
-        parsed = JSON.parse(attributes_json)
-        if obj = parsed.as_h?
-          obj.each do |k, v|
-            writer.write_message_field(field_num, encode_key_value(k, v))
-          end
-        end
-      rescue JSON::ParseException
-      end
-
       private def hex_digit?(b : UInt8) : Bool
         (b >= '0'.ord && b <= '9'.ord) ||
           (b >= 'a'.ord && b <= 'f'.ord) ||
           (b >= 'A'.ord && b <= 'F'.ord)
       end
 
-      # ------------------------------------------------------------------
-      # Private Protobuf Helpers: Logs
-      # ------------------------------------------------------------------
-
-      private def encode_resource_logs(service_name : String, records : Array(OtelLogRecord)) : Bytes
-        w = WireWriter.new
-        first = records[0]
-        res_bytes = encode_resource(service_name, first.resource_attributes_json)
-        w.write_message_field(1, res_bytes) unless res_bytes.empty?
-
-        sw = WireWriter.new
-        scope_bytes = encode_scope(first.scope_name, first.scope_version)
-        sw.write_message_field(1, scope_bytes) unless scope_bytes.empty?
-        records.each do |rec|
-          sw.write_message_field(2, encode_log_record(rec))
-        end
-        sw.write_string_field(3, first.schema_url) unless first.schema_url.empty?
-        w.write_message_field(2, sw.to_slice)
-        w.write_string_field(3, first.schema_url) unless first.schema_url.empty?
-        w.to_slice
-      end
-
-      private def encode_log_record(rec : OtelLogRecord) : Bytes
-        w = WireWriter.new
-        w.write_fixed64_field(1, rec.time_unix_nano)
-        w.write_varint_field(2, rec.severity_number)
-        w.write_string_field(3, rec.severity_text)
-        if rec.body_type != "empty" && (!rec.body.empty? || !rec.body_json.empty?)
-          if !rec.body_json.empty? && rec.body_type != "string"
-            begin
-              w.write_message_field(5, encode_any_value(JSON.parse(rec.body_json)))
-            rescue JSON::ParseException
-              bw = WireWriter.new
-              bw.write_string_field_always(1, rec.body)
-              w.write_message_field(5, bw.to_slice)
-            end
-          else
-            bw = WireWriter.new
-            bw.write_string_field_always(1, rec.body)
-            w.write_message_field(5, bw.to_slice)
-          end
-        end
-        encode_attributes_json_fields(w, 6, rec.attributes_json)
-        w.write_varint_field(7, rec.dropped_attributes_count) if rec.dropped_attributes_count > 0
-        w.write_fixed32_field(8, rec.trace_flags) if rec.trace_flags > 0
-        w.write_bytes_field(9, hex_to_bytes(rec.trace_id)) unless rec.trace_id.empty?
-        w.write_bytes_field(10, hex_to_bytes(rec.span_id)) unless rec.span_id.empty?
-        w.write_fixed64_field(11, rec.observed_time_unix_nano) if rec.observed_time_unix_nano != 0
-        w.write_string_field(12, rec.event_name) unless rec.event_name.empty?
-        w.to_slice
-      end
-
       private def extract_any_value_string_fast(val_slice : Bytes) : String
         return "" if val_slice.empty?
-        vc = ProtoCursor.new(val_slice)
+        vc = ::Protobuf::SliceReader.new(val_slice)
         while vc.remaining?
           tag = vc.read_varint
           fn = (tag >> 3).to_i32
-          wt = (tag & 0x07_u64).to_i32
-          if fn == 1 && wt == Querious::Flight::Protobuf::WIRE_LEN
+          wt = (tag & 0x07_u64).to_u8
+          if fn == 1 && wt == ::Protobuf::WIRE_LEN
             return vc.read_string
           else
             return any_to_string(decode_any_value(val_slice))
@@ -1929,21 +1776,21 @@ module Querious
         service_name = ""
         attr_io = scratch.sub_attr_io
         attr_count = 0
-        cur = ProtoCursor.new(bytes)
+        cur = ::Protobuf::SliceReader.new(bytes)
         while cur.remaining?
           tag = cur.read_varint
           fn = (tag >> 3).to_i32
-          wt = (tag & 0x07_u64).to_i32
-          if fn == 1 && wt == Querious::Flight::Protobuf::WIRE_LEN
+          wt = (tag & 0x07_u64).to_u8
+          if fn == 1 && wt == ::Protobuf::WIRE_LEN
             kv_slice = cur.read_slice
             key_slice = Bytes.empty
             val_slice = Bytes.empty
             has_val = false
-            kvc = ProtoCursor.new(kv_slice)
+            kvc = ::Protobuf::SliceReader.new(kv_slice)
             while kvc.remaining?
               ktag = kvc.read_varint
               kfn = (ktag >> 3).to_i32
-              kwt = (ktag & 0x07_u64).to_i32
+              kwt = (ktag & 0x07_u64).to_u8
               case kfn
               when 1 then key_slice = kvc.read_slice
               when 2
@@ -1990,11 +1837,11 @@ module Querious
         version = ""
         attr_io = scratch.sub_attr_io
         attr_count = 0
-        cur = ProtoCursor.new(bytes)
+        cur = ::Protobuf::SliceReader.new(bytes)
         while cur.remaining?
           tag = cur.read_varint
           fn = (tag >> 3).to_i32
-          wt = (tag & 0x07_u64).to_i32
+          wt = (tag & 0x07_u64).to_u8
           case fn
           when 1 then name = cur.read_string
           when 2 then version = cur.read_string
@@ -2029,11 +1876,11 @@ module Querious
         scope_slices = scratch.scope_slices
         scope_slices.clear
 
-        cur = ProtoCursor.new(bytes)
+        cur = ::Protobuf::SliceReader.new(bytes)
         while cur.remaining?
           tag = cur.read_varint
           fn = (tag >> 3).to_i32
-          wt = (tag & 0x07_u64).to_i32
+          wt = (tag & 0x07_u64).to_u8
           case fn
           when 1 then service_name, res_attrs_json = decode_resource_fast(cur.read_slice, scratch)
           when 2 then scope_slices << cur.read_slice
@@ -2049,11 +1896,11 @@ module Querious
           sl_schema_url = rl_schema_url
           item_slices.clear
 
-          sc = ProtoCursor.new(blob)
+          sc = ::Protobuf::SliceReader.new(blob)
           while sc.remaining?
             tag = sc.read_varint
             sfn = (tag >> 3).to_i32
-            swt = (tag & 0x07_u64).to_i32
+            swt = (tag & 0x07_u64).to_u8
             case sfn
             when 1 then scope_name, scope_ver, _ = decode_scope_fast(sc.read_slice, scratch)
             when 2 then item_slices << sc.read_slice
@@ -2093,11 +1940,11 @@ module Querious
         attr_count = 0
         attr_io = scratch.attr_io
 
-        cur = ProtoCursor.new(bytes)
+        cur = ::Protobuf::SliceReader.new(bytes)
         while cur.remaining?
           tag = cur.read_varint
           fn = (tag >> 3).to_i32
-          wt = (tag & 0x07_u64).to_i32
+          wt = (tag & 0x07_u64).to_u8
           case fn
           when 1 then time_ns = cur.read_fixed64.to_i64!
           when 2 then sev_num = cur.read_int32
@@ -2106,11 +1953,11 @@ module Querious
             body_slice = cur.read_slice
             fast_string = false
             unless body_slice.empty?
-              bc = ProtoCursor.new(body_slice)
+              bc = ::Protobuf::SliceReader.new(body_slice)
               btag = bc.read_varint
               bfn = (btag >> 3).to_i32
-              bwt = (btag & 0x07_u64).to_i32
-              if bfn == 1 && bwt == Querious::Flight::Protobuf::WIRE_LEN
+              bwt = (btag & 0x07_u64).to_u8
+              if bfn == 1 && bwt == ::Protobuf::WIRE_LEN
                 str_slice = bc.read_slice
                 if !bc.remaining?
                   body_type = "string"
@@ -2174,288 +2021,6 @@ module Querious
         )
       end
 
-      private def decode_resource_logs(bytes : Bytes, out_records : Array(OtelLogRecord), tenant_id : String) : Nil
-        service_name = ""
-        res_attrs_json = "{}"
-        rl_schema_url = ""
-        scope_logs_blobs = [] of Bytes
-
-        r = WireReader.new(bytes)
-        r.each_field do |fn, wt|
-          case fn
-          when 1 then service_name, res_attrs_json = decode_resource(r.read_bytes)
-          when 2 then scope_logs_blobs << r.read_bytes
-          when 3 then rl_schema_url = r.read_string
-          else        r.skip(wt)
-          end
-        end
-
-        scope_logs_blobs.each do |blob|
-          scope_name = ""
-          scope_ver = ""
-          sl_schema_url = rl_schema_url
-          log_blobs = [] of Bytes
-          sr = WireReader.new(blob)
-          sr.each_field do |sfn, swt|
-            case sfn
-            when 1 then scope_name, scope_ver, _ = decode_scope(sr.read_bytes)
-            when 2 then log_blobs << sr.read_bytes
-            when 3 then sl_schema_url = sr.read_string
-            else        sr.skip(swt)
-            end
-          end
-
-          log_blobs.each do |lb|
-            out_records << decode_log_record(lb, service_name, res_attrs_json, scope_name, scope_ver, sl_schema_url, tenant_id)
-          end
-        end
-      end
-
-      private def decode_log_record(
-        bytes : Bytes,
-        service_name : String,
-        res_attrs_json : String,
-        scope_name : String,
-        scope_ver : String,
-        schema_url : String,
-        tenant_id : String,
-      ) : OtelLogRecord
-        time_ns = 0_i64
-        observed_ns = 0_i64
-        sev_num = 0
-        sev_text = ""
-        body_type = "empty"
-        body = ""
-        body_json = ""
-        trace_id = ""
-        span_id = ""
-        trace_flags = 0_u32
-        dropped_attrs = 0_u32
-        event_name = ""
-        attrs = {} of String => JSON::Any
-
-        r = WireReader.new(bytes)
-        r.each_field do |fn, wt|
-          case fn
-          when 1 then time_ns = r.read_fixed64.to_i64!
-          when 2 then sev_num = r.read_int32
-          when 3 then sev_text = r.read_string
-          when 5
-            body_type, any_val = decode_any_value_typed(r.read_bytes)
-            body = any_to_string(any_val)
-            body_json = any_val.to_json
-          when 6
-            k, v = decode_key_value(r.read_bytes)
-            attrs[k] = v unless k.empty?
-          when  7 then dropped_attrs = r.read_uint32
-          when  8 then trace_flags = r.read_fixed32
-          when  9 then trace_id = r.read_bytes.hexstring
-          when 10 then span_id = r.read_bytes.hexstring
-          when 11 then observed_ns = r.read_fixed64.to_i64!
-          when 12 then event_name = r.read_string
-          else         r.skip(wt)
-          end
-        end
-
-        OtelLogRecord.new(
-          time_unix_nano: time_ns != 0_i64 ? time_ns : observed_ns,
-          severity_number: sev_num,
-          severity_text: sev_text,
-          service_name: service_name,
-          body: body,
-          trace_id: trace_id,
-          span_id: span_id,
-          attributes_json: serialize_attributes(attrs),
-          observed_time_unix_nano: observed_ns,
-          body_type: body_type,
-          body_json: body_json,
-          event_name: event_name,
-          trace_flags: trace_flags,
-          dropped_attributes_count: dropped_attrs,
-          schema_url: schema_url,
-          resource_attributes_json: res_attrs_json,
-          scope_name: scope_name,
-          scope_version: scope_ver,
-          tenant_id: tenant_id,
-        )
-      end
-
-      # ------------------------------------------------------------------
-      # Private Protobuf Helpers: Metrics
-      # ------------------------------------------------------------------
-
-      private def encode_resource_metrics(service_name : String, points : Array(OtelMetricPoint)) : Bytes
-        w = WireWriter.new
-        first = points[0]
-        res_bytes = encode_resource(service_name, first.resource_attributes_json)
-        w.write_message_field(1, res_bytes) unless res_bytes.empty?
-
-        metric_groups = {} of {String, String, String} => Array(OtelMetricPoint)
-        points.each do |pt|
-          key = {pt.name, pt.metric_type.downcase, pt.unit}
-          list = metric_groups[key]?
-          if list
-            list << pt
-          else
-            metric_groups[key] = [pt]
-          end
-        end
-
-        sw = WireWriter.new
-        scope_bytes = encode_scope(first.scope_name, first.scope_version)
-        sw.write_message_field(1, scope_bytes) unless scope_bytes.empty?
-        metric_groups.each do |(name, mtype, unit), mpoints|
-          sw.write_message_field(2, encode_metric(name, mtype, unit, mpoints))
-        end
-        sw.write_string_field(3, first.schema_url) unless first.schema_url.empty?
-        w.write_message_field(2, sw.to_slice)
-        w.write_string_field(3, first.schema_url) unless first.schema_url.empty?
-        w.to_slice
-      end
-
-      private def encode_metric(name : String, metric_type : String, unit : String, points : Array(OtelMetricPoint)) : Bytes
-        first = points[0]
-        w = WireWriter.new
-        w.write_string_field(1, name)
-        w.write_string_field(2, first.description) unless first.description.empty?
-        w.write_string_field(3, unit)
-
-        case metric_type
-        when "sum", "counter"
-          dw = WireWriter.new
-          points.each { |pt| dw.write_message_field(1, encode_number_data_point(pt)) }
-          temp = first.aggregation_temporality > 0 ? first.aggregation_temporality : AGGREGATION_TEMPORALITY_CUMULATIVE
-          dw.write_varint_field(2, temp)
-          dw.write_bool_field(3, first.is_monotonic? || metric_type == "counter")
-          w.write_message_field(7, dw.to_slice)
-        when "histogram"
-          dw = WireWriter.new
-          points.each { |pt| dw.write_message_field(1, encode_histogram_data_point(pt)) }
-          temp = first.aggregation_temporality > 0 ? first.aggregation_temporality : AGGREGATION_TEMPORALITY_CUMULATIVE
-          dw.write_varint_field(2, temp)
-          w.write_message_field(9, dw.to_slice)
-        when "exponential_histogram"
-          dw = WireWriter.new
-          points.each { |pt| dw.write_message_field(1, encode_exp_histogram_data_point(pt)) }
-          temp = first.aggregation_temporality > 0 ? first.aggregation_temporality : AGGREGATION_TEMPORALITY_CUMULATIVE
-          dw.write_varint_field(2, temp)
-          w.write_message_field(10, dw.to_slice)
-        when "summary"
-          dw = WireWriter.new
-          points.each { |pt| dw.write_message_field(1, encode_summary_data_point(pt)) }
-          w.write_message_field(11, dw.to_slice)
-        else
-          dw = WireWriter.new
-          points.each { |pt| dw.write_message_field(1, encode_number_data_point(pt)) }
-          w.write_message_field(5, dw.to_slice)
-        end
-
-        encode_attributes_json_fields(w, 12, first.metadata_json)
-        w.to_slice
-      end
-
-      private def encode_exemplar(ex : OtelExemplar) : Bytes
-        w = WireWriter.new
-        w.write_fixed64_field(2, ex.time_unix_nano)
-        w.write_double_field(3, ex.value, emit_zero: true)
-        w.write_bytes_field(4, hex_to_bytes(ex.span_id)) unless ex.span_id.empty?
-        w.write_bytes_field(5, hex_to_bytes(ex.trace_id)) unless ex.trace_id.empty?
-        encode_attributes_json_fields(w, 7, ex.filtered_attributes_json)
-        w.to_slice
-      end
-
-      private def encode_number_data_point(pt : OtelMetricPoint) : Bytes
-        w = WireWriter.new
-        w.write_fixed64_field(2, pt.start_time_unix_nano) if pt.start_time_unix_nano != 0
-        w.write_fixed64_field(3, pt.time_unix_nano)
-        w.write_double_field(4, pt.value, emit_zero: true)
-        pt.exemplars.each { |ex| w.write_message_field(5, encode_exemplar(ex)) }
-        encode_attributes_json_fields(w, 7, pt.attributes_json)
-        w.write_varint_field(8, pt.flags) if pt.flags > 0
-        w.to_slice
-      end
-
-      private def encode_histogram_data_point(pt : OtelMetricPoint) : Bytes
-        w = WireWriter.new
-        w.write_fixed64_field(2, pt.start_time_unix_nano) if pt.start_time_unix_nano != 0
-        w.write_fixed64_field(3, pt.time_unix_nano)
-        w.write_fixed64_field(4, pt.count || 0_u64, emit_zero: true)
-        if s = pt.sum
-          w.write_double_field(5, s, emit_zero: true)
-        end
-        w.write_packed_fixed64_field(6, pt.bucket_counts)
-        w.write_packed_double_field(7, pt.explicit_bounds)
-        pt.exemplars.each { |ex| w.write_message_field(8, encode_exemplar(ex)) }
-        encode_attributes_json_fields(w, 9, pt.attributes_json)
-        w.write_varint_field(10, pt.flags) if pt.flags > 0
-        if mn = pt.min
-          w.write_double_field(11, mn, emit_zero: true)
-        end
-        if mx = pt.max
-          w.write_double_field(12, mx, emit_zero: true)
-        end
-        w.to_slice
-      end
-
-      private def encode_exp_histogram_buckets(offset : Int32, counts : Array(UInt64)) : Bytes
-        w = WireWriter.new
-        w.write_sint32_field(1, offset)
-        w.write_packed_uint64_field(2, counts)
-        w.to_slice
-      end
-
-      private def encode_exp_histogram_data_point(pt : OtelMetricPoint) : Bytes
-        w = WireWriter.new
-        encode_attributes_json_fields(w, 1, pt.attributes_json)
-        w.write_fixed64_field(2, pt.start_time_unix_nano) if pt.start_time_unix_nano != 0
-        w.write_fixed64_field(3, pt.time_unix_nano)
-        w.write_fixed64_field(4, pt.count || 0_u64, emit_zero: true)
-        if s = pt.sum
-          w.write_double_field(5, s, emit_zero: true)
-        end
-        if sc = pt.scale
-          w.write_sint32_field(6, sc, emit_zero: true)
-        end
-        w.write_fixed64_field(7, pt.zero_count || 0_u64) if pt.zero_count
-        if !pt.positive_bucket_counts.empty? || pt.positive_offset
-          w.write_message_field(8, encode_exp_histogram_buckets(pt.positive_offset || 0, pt.positive_bucket_counts))
-        end
-        if !pt.negative_bucket_counts.empty? || pt.negative_offset
-          w.write_message_field(9, encode_exp_histogram_buckets(pt.negative_offset || 0, pt.negative_bucket_counts))
-        end
-        w.write_varint_field(10, pt.flags) if pt.flags > 0
-        pt.exemplars.each { |ex| w.write_message_field(11, encode_exemplar(ex)) }
-        if mn = pt.min
-          w.write_double_field(12, mn, emit_zero: true)
-        end
-        if mx = pt.max
-          w.write_double_field(13, mx, emit_zero: true)
-        end
-        if zt = pt.zero_threshold
-          w.write_double_field(14, zt, emit_zero: true)
-        end
-        w.to_slice
-      end
-
-      private def encode_summary_data_point(pt : OtelMetricPoint) : Bytes
-        w = WireWriter.new
-        w.write_fixed64_field(2, pt.start_time_unix_nano) if pt.start_time_unix_nano != 0
-        w.write_fixed64_field(3, pt.time_unix_nano)
-        w.write_fixed64_field(4, pt.count || 0_u64, emit_zero: true)
-        if s = pt.sum
-          w.write_double_field(5, s, emit_zero: true)
-        end
-        pt.quantile_values.each do |qv|
-          qw = WireWriter.new
-          qw.write_double_field(1, qv.quantile, emit_zero: true)
-          qw.write_double_field(2, qv.value, emit_zero: true)
-          w.write_message_field(6, qw.to_slice)
-        end
-        encode_attributes_json_fields(w, 7, pt.attributes_json)
-        w.write_varint_field(8, pt.flags) if pt.flags > 0
-        w.to_slice
-      end
-
       private def decode_resource_metrics_fast(
         bytes : Bytes,
         out_points : Array(OtelMetricPoint),
@@ -2468,11 +2033,11 @@ module Querious
         scope_slices = scratch.scope_slices
         scope_slices.clear
 
-        cur = ProtoCursor.new(bytes)
+        cur = ::Protobuf::SliceReader.new(bytes)
         while cur.remaining?
           tag = cur.read_varint
           fn = (tag >> 3).to_i32
-          wt = (tag & 0x07_u64).to_i32
+          wt = (tag & 0x07_u64).to_u8
           case fn
           when 1 then service_name, res_attrs_json = decode_resource_fast(cur.read_slice, scratch)
           when 2 then scope_slices << cur.read_slice
@@ -2490,11 +2055,11 @@ module Querious
           sm_schema_url = rm_schema_url
           item_slices.clear
 
-          sc = ProtoCursor.new(blob)
+          sc = ::Protobuf::SliceReader.new(blob)
           while sc.remaining?
             tag = sc.read_varint
             sfn = (tag >> 3).to_i32
-            swt = (tag & 0x07_u64).to_i32
+            swt = (tag & 0x07_u64).to_u8
             case sfn
             when 1 then scope_name, scope_ver, _ = decode_scope_fast(sc.read_slice, scratch)
             when 2 then item_slices << sc.read_slice
@@ -2532,11 +2097,11 @@ module Querious
         exp_hist_blob : Bytes? = nil
         summary_blob : Bytes? = nil
 
-        cur = ProtoCursor.new(bytes)
+        cur = ::Protobuf::SliceReader.new(bytes)
         while cur.remaining?
           tag = cur.read_varint
           fn = (tag >> 3).to_i32
-          wt = (tag & 0x07_u64).to_i32
+          wt = (tag & 0x07_u64).to_u8
           case fn
           when  1 then name = scratch.intern_name(cur.read_slice)
           when  2 then desc = cur.read_string
@@ -2585,11 +2150,11 @@ module Querious
         attr_io = scratch.sub_attr_io
         attr_count = 0
 
-        cur = ProtoCursor.new(bytes)
+        cur = ::Protobuf::SliceReader.new(bytes)
         while cur.remaining?
           tag = cur.read_varint
           fn = (tag >> 3).to_i32
-          wt = (tag & 0x07_u64).to_i32
+          wt = (tag & 0x07_u64).to_u8
           case fn
           when 2 then time_ns = cur.read_fixed64.to_i64!
           when 3 then val = cur.read_double
@@ -2645,11 +2210,11 @@ module Querious
         temporality = 0
         is_monotonic = false
 
-        cur = ProtoCursor.new(bytes)
+        cur = ::Protobuf::SliceReader.new(bytes)
         while cur.remaining?
           tag = cur.read_varint
           fn = (tag >> 3).to_i32
-          wt = (tag & 0x07_u64).to_i32
+          wt = (tag & 0x07_u64).to_u8
           case fn
           when 1 then dp_slices << cur.read_slice
           when 2 then temporality = cur.read_int32
@@ -2692,11 +2257,11 @@ module Querious
         attr_io = scratch.attr_io
         exemplars : Array(OtelExemplar)? = nil
 
-        cur = ProtoCursor.new(bytes)
+        cur = ::Protobuf::SliceReader.new(bytes)
         while cur.remaining?
           tag = cur.read_varint
           fn = (tag >> 3).to_i32
-          wt = (tag & 0x07_u64).to_i32
+          wt = (tag & 0x07_u64).to_u8
           case fn
           when 2 then start_ns = cur.read_fixed64.to_i64!
           when 3 then time_ns = cur.read_fixed64.to_i64!
@@ -2766,11 +2331,11 @@ module Querious
         dp_slices = scratch.dp_slices
         dp_slices.clear
         temporality = 0
-        cur = ProtoCursor.new(bytes)
+        cur = ::Protobuf::SliceReader.new(bytes)
         while cur.remaining?
           tag = cur.read_varint
           fn = (tag >> 3).to_i32
-          wt = (tag & 0x07_u64).to_i32
+          wt = (tag & 0x07_u64).to_u8
           case fn
           when 1 then dp_slices << cur.read_slice
           when 2 then temporality = cur.read_int32
@@ -2792,25 +2357,25 @@ module Querious
           exemplars : Array(OtelExemplar)? = nil
           attr_count = 0
 
-          dc = ProtoCursor.new(blob)
+          dc = ::Protobuf::SliceReader.new(blob)
           while dc.remaining?
             dtag = dc.read_varint
             dfn = (dtag >> 3).to_i32
-            dwt = (dtag & 0x07_u64).to_i32
+            dwt = (dtag & 0x07_u64).to_u8
             case dfn
             when 2 then start_ns = dc.read_fixed64.to_i64!
             when 3 then time_ns = dc.read_fixed64.to_i64!
             when 4 then count = dc.read_fixed64
             when 5 then sum_val = dc.read_double
             when 6
-              if dwt == Querious::Flight::Protobuf::WIRE_LEN
-                dc.read_packed_fixed64s(bucket_counts)
+              if dwt == ::Protobuf::WIRE_LEN
+                dc.read_packed_fixed64s(dwt, into: bucket_counts)
               else
                 bucket_counts << dc.read_fixed64
               end
             when 7
-              if dwt == Querious::Flight::Protobuf::WIRE_LEN
-                dc.read_packed_doubles(explicit_bounds)
+              if dwt == ::Protobuf::WIRE_LEN
+                dc.read_packed_doubles(dwt, into: explicit_bounds)
               else
                 explicit_bounds << dc.read_double
               end
@@ -2870,16 +2435,16 @@ module Querious
       private def decode_exp_histogram_buckets_fast(bytes : Bytes) : {Int32, Array(UInt64)}
         offset = 0
         counts = [] of UInt64
-        cur = ProtoCursor.new(bytes)
+        cur = ::Protobuf::SliceReader.new(bytes)
         while cur.remaining?
           tag = cur.read_varint
           fn = (tag >> 3).to_i32
-          wt = (tag & 0x07_u64).to_i32
+          wt = (tag & 0x07_u64).to_u8
           case fn
           when 1 then offset = cur.read_sint32
           when 2
-            if wt == Querious::Flight::Protobuf::WIRE_LEN
-              cur.read_packed_uint64s(counts)
+            if wt == ::Protobuf::WIRE_LEN
+              cur.read_packed_uint64s(wt, into: counts)
             else
               counts << cur.read_varint
             end
@@ -2909,11 +2474,11 @@ module Querious
         dp_slices = scratch.dp_slices
         dp_slices.clear
         temporality = 0
-        cur = ProtoCursor.new(bytes)
+        cur = ::Protobuf::SliceReader.new(bytes)
         while cur.remaining?
           tag = cur.read_varint
           fn = (tag >> 3).to_i32
-          wt = (tag & 0x07_u64).to_i32
+          wt = (tag & 0x07_u64).to_u8
           case fn
           when 1 then dp_slices << cur.read_slice
           when 2 then temporality = cur.read_int32
@@ -2940,11 +2505,11 @@ module Querious
           exemplars : Array(OtelExemplar)? = nil
           attr_count = 0
 
-          dc = ProtoCursor.new(blob)
+          dc = ::Protobuf::SliceReader.new(blob)
           while dc.remaining?
             dtag = dc.read_varint
             dfn = (dtag >> 3).to_i32
-            dwt = (dtag & 0x07_u64).to_i32
+            dwt = (dtag & 0x07_u64).to_u8
             case dfn
             when 1
               if attr_count == 0
@@ -3030,12 +2595,12 @@ module Querious
         scratch : TraceDecodeScratch,
       ) : Nil
         attr_io = scratch.attr_io
-        cur = ProtoCursor.new(bytes)
+        cur = ::Protobuf::SliceReader.new(bytes)
         while cur.remaining?
           tag = cur.read_varint
           fn = (tag >> 3).to_i32
-          wt = (tag & 0x07_u64).to_i32
-          if fn == 1 && wt == Querious::Flight::Protobuf::WIRE_LEN
+          wt = (tag & 0x07_u64).to_u8
+          if fn == 1 && wt == ::Protobuf::WIRE_LEN
             start_ns = 0_i64
             time_ns = 0_i64
             count = 0_u64
@@ -3044,11 +2609,11 @@ module Querious
             quantiles = [] of OtelSummaryQuantile
             attr_count = 0
 
-            dc = ProtoCursor.new(cur.read_slice)
+            dc = ::Protobuf::SliceReader.new(cur.read_slice)
             while dc.remaining?
               dtag = dc.read_varint
               dfn = (dtag >> 3).to_i32
-              dwt = (dtag & 0x07_u64).to_i32
+              dwt = (dtag & 0x07_u64).to_u8
               case dfn
               when 2 then start_ns = dc.read_fixed64.to_i64!
               when 3 then time_ns = dc.read_fixed64.to_i64!
@@ -3057,11 +2622,11 @@ module Querious
               when 6
                 q = 0.0
                 v = 0.0
-                qc = ProtoCursor.new(dc.read_slice)
+                qc = ::Protobuf::SliceReader.new(dc.read_slice)
                 while qc.remaining?
                   qtag = qc.read_varint
                   qfn = (qtag >> 3).to_i32
-                  qwt = (qtag & 0x07_u64).to_i32
+                  qwt = (qtag & 0x07_u64).to_u8
                   case qfn
                   when 1 then q = qc.read_double
                   when 2 then v = qc.read_double
@@ -3115,542 +2680,12 @@ module Querious
         end
       end
 
-      private def decode_resource_metrics(bytes : Bytes, out_points : Array(OtelMetricPoint), tenant_id : String) : Nil
-        service_name = ""
-        res_attrs_json = "{}"
-        rm_schema_url = ""
-        scope_metrics_blobs = [] of Bytes
-
-        r = WireReader.new(bytes)
-        r.each_field do |fn, wt|
-          case fn
-          when 1 then service_name, res_attrs_json = decode_resource(r.read_bytes)
-          when 2 then scope_metrics_blobs << r.read_bytes
-          when 3 then rm_schema_url = r.read_string
-          else        r.skip(wt)
-          end
-        end
-
-        res_id = SeriesIdentity.compute_resource_id(res_attrs_json)
-
-        scope_metrics_blobs.each do |blob|
-          scope_name = ""
-          scope_ver = ""
-          sm_schema_url = rm_schema_url
-          metric_blobs = [] of Bytes
-          sr = WireReader.new(blob)
-          sr.each_field do |sfn, swt|
-            case sfn
-            when 1 then scope_name, scope_ver, _ = decode_scope(sr.read_bytes)
-            when 2 then metric_blobs << sr.read_bytes
-            when 3 then sm_schema_url = sr.read_string
-            else        sr.skip(swt)
-            end
-          end
-
-          metric_blobs.each do |mb|
-            decode_metric(mb, service_name, res_attrs_json, res_id, scope_name, scope_ver, sm_schema_url, tenant_id, out_points)
-          end
-        end
-      end
-
-      private def decode_metric(
-        bytes : Bytes,
-        service_name : String,
-        res_attrs_json : String,
-        res_id : String,
-        scope_name : String,
-        scope_ver : String,
-        schema_url : String,
-        tenant_id : String,
-        out_points : Array(OtelMetricPoint),
-      ) : Nil
-        name = ""
-        desc = ""
-        unit = ""
-        meta = {} of String => JSON::Any
-        gauge_blob : Bytes? = nil
-        sum_blob : Bytes? = nil
-        hist_blob : Bytes? = nil
-        exp_hist_blob : Bytes? = nil
-        summary_blob : Bytes? = nil
-
-        r = WireReader.new(bytes)
-        r.each_field do |fn, wt|
-          case fn
-          when  1 then name = r.read_string
-          when  2 then desc = r.read_string
-          when  3 then unit = r.read_string
-          when  5 then gauge_blob = r.read_bytes
-          when  7 then sum_blob = r.read_bytes
-          when  9 then hist_blob = r.read_bytes
-          when 10 then exp_hist_blob = r.read_bytes
-          when 11 then summary_blob = r.read_bytes
-          when 12
-            k, v = decode_key_value(r.read_bytes)
-            meta[k] = v unless k.empty?
-          else
-            r.skip(wt)
-          end
-        end
-
-        meta_json = serialize_attributes(meta)
-
-        if gb = gauge_blob
-          decode_data_point_container(gb, service_name, name, "gauge", unit, desc, meta_json, res_attrs_json, res_id, scope_name, scope_ver, schema_url, tenant_id, out_points)
-        elsif sb = sum_blob
-          decode_data_point_container(sb, service_name, name, "sum", unit, desc, meta_json, res_attrs_json, res_id, scope_name, scope_ver, schema_url, tenant_id, out_points)
-        elsif hb = hist_blob
-          decode_histogram_container(hb, service_name, name, unit, desc, meta_json, res_attrs_json, res_id, scope_name, scope_ver, schema_url, tenant_id, out_points)
-        elsif ehb = exp_hist_blob
-          decode_exp_histogram_container(ehb, service_name, name, unit, desc, meta_json, res_attrs_json, res_id, scope_name, scope_ver, schema_url, tenant_id, out_points)
-        elsif sumb = summary_blob
-          decode_summary_container(sumb, service_name, name, unit, desc, meta_json, res_attrs_json, res_id, scope_name, scope_ver, schema_url, tenant_id, out_points)
-        end
-      end
-
-      private def decode_exemplar(bytes : Bytes) : OtelExemplar
-        time_ns = 0_i64
-        val = 0.0
-        span_id = ""
-        trace_id = ""
-        attrs = {} of String => JSON::Any
-
-        r = WireReader.new(bytes)
-        r.each_field do |fn, wt|
-          case fn
-          when 2 then time_ns = r.read_fixed64.to_i64!
-          when 3 then val = r.read_double
-          when 4 then span_id = r.read_bytes.hexstring
-          when 5 then trace_id = r.read_bytes.hexstring
-          when 6 then val = r.read_sfixed64.to_f64
-          when 7
-            k, v = decode_key_value(r.read_bytes)
-            attrs[k] = v unless k.empty?
-          else
-            r.skip(wt)
-          end
-        end
-
-        OtelExemplar.new(
-          time_unix_nano: time_ns,
-          value: val,
-          trace_id: trace_id,
-          span_id: span_id,
-          filtered_attributes_json: serialize_attributes(attrs),
-        )
-      end
-
-      private def decode_data_point_container(
-        bytes : Bytes,
-        service_name : String,
-        name : String,
-        metric_type : String,
-        unit : String,
-        desc : String,
-        meta_json : String,
-        res_attrs_json : String,
-        res_id : String,
-        scope_name : String,
-        scope_ver : String,
-        schema_url : String,
-        tenant_id : String,
-        out_points : Array(OtelMetricPoint),
-      ) : Nil
-        dp_blobs = [] of Bytes
-        temporality = 0
-        is_monotonic = false
-
-        r = WireReader.new(bytes)
-        r.each_field do |fn, wt|
-          case fn
-          when 1 then dp_blobs << r.read_bytes
-          when 2 then temporality = r.read_int32
-          when 3 then is_monotonic = r.read_bool
-          else        r.skip(wt)
-          end
-        end
-
-        dp_blobs.each do |blob|
-          out_points << decode_number_data_point(
-            blob, service_name, name, metric_type, unit, desc, meta_json,
-            temporality, is_monotonic, res_attrs_json, res_id, scope_name, scope_ver, schema_url, tenant_id
-          )
-        end
-      end
-
-      private def decode_number_data_point(
-        bytes : Bytes,
-        service_name : String,
-        name : String,
-        metric_type : String,
-        unit : String,
-        desc : String,
-        meta_json : String,
-        temporality : Int32,
-        is_monotonic : Bool,
-        res_attrs_json : String,
-        res_id : String,
-        scope_name : String,
-        scope_ver : String,
-        schema_url : String,
-        tenant_id : String,
-      ) : OtelMetricPoint
-        start_ns = 0_i64
-        time_ns = 0_i64
-        value = 0.0
-        flags = 0_u32
-        attrs = {} of String => JSON::Any
-        exemplars = [] of OtelExemplar
-
-        r = WireReader.new(bytes)
-        r.each_field do |fn, wt|
-          case fn
-          when 2 then start_ns = r.read_fixed64.to_i64!
-          when 3 then time_ns = r.read_fixed64.to_i64!
-          when 4 then value = r.read_double
-          when 5 then exemplars << decode_exemplar(r.read_bytes)
-          when 6 then value = r.read_sfixed64.to_f64
-          when 7
-            k, v = decode_key_value(r.read_bytes)
-            attrs[k] = v unless k.empty?
-          when 8 then flags = r.read_uint32
-          else        r.skip(wt)
-          end
-        end
-
-        OtelMetricPoint.new(
-          time_unix_nano: time_ns,
-          service_name: service_name,
-          name: name,
-          metric_type: metric_type,
-          value: value,
-          unit: unit,
-          attributes_json: serialize_attributes(attrs),
-          start_time_unix_nano: start_ns,
-          aggregation_temporality: temporality,
-          is_monotonic: is_monotonic,
-          flags: flags,
-          description: desc,
-          metadata_json: meta_json,
-          exemplars: exemplars,
-          resource_attributes_json: res_attrs_json,
-          resource_id: res_id,
-          scope_name: scope_name,
-          scope_version: scope_ver,
-          schema_url: schema_url,
-          tenant_id: tenant_id,
-        )
-      end
-
-      private def decode_histogram_container(
-        bytes : Bytes,
-        service_name : String,
-        name : String,
-        unit : String,
-        desc : String,
-        meta_json : String,
-        res_attrs_json : String,
-        res_id : String,
-        scope_name : String,
-        scope_ver : String,
-        schema_url : String,
-        tenant_id : String,
-        out_points : Array(OtelMetricPoint),
-      ) : Nil
-        dp_blobs = [] of Bytes
-        temporality = 0
-        r = WireReader.new(bytes)
-        r.each_field do |fn, wt|
-          case fn
-          when 1 then dp_blobs << r.read_bytes
-          when 2 then temporality = r.read_int32
-          else        r.skip(wt)
-          end
-        end
-
-        dp_blobs.each do |blob|
-          start_ns = 0_i64
-          time_ns = 0_i64
-          count = 0_u64
-          sum_val : Float64? = nil
-          min_val : Float64? = nil
-          max_val : Float64? = nil
-          flags = 0_u32
-          bucket_counts = [] of UInt64
-          explicit_bounds = [] of Float64
-          exemplars = [] of OtelExemplar
-          attrs = {} of String => JSON::Any
-
-          dr = WireReader.new(blob)
-          dr.each_field do |dfn, dwt|
-            case dfn
-            when 2 then start_ns = dr.read_fixed64.to_i64!
-            when 3 then time_ns = dr.read_fixed64.to_i64!
-            when 4 then count = dr.read_fixed64
-            when 5 then sum_val = dr.read_double
-            when 6
-              if dwt == Querious::Flight::Protobuf::WIRE_LEN
-                dr.read_packed_fixed64s(bucket_counts)
-              else
-                bucket_counts << dr.read_fixed64
-              end
-            when 7
-              if dwt == Querious::Flight::Protobuf::WIRE_LEN
-                dr.read_packed_doubles(explicit_bounds)
-              else
-                explicit_bounds << dr.read_double
-              end
-            when 8 then exemplars << decode_exemplar(dr.read_bytes)
-            when 9
-              k, v = decode_key_value(dr.read_bytes)
-              attrs[k] = v unless k.empty?
-            when 10 then flags = dr.read_uint32
-            when 11 then min_val = dr.read_double
-            when 12 then max_val = dr.read_double
-            else         dr.skip(dwt)
-            end
-          end
-
-          out_points << OtelMetricPoint.new(
-            time_unix_nano: time_ns,
-            service_name: service_name,
-            name: name,
-            metric_type: "histogram",
-            value: sum_val || count.to_f64,
-            unit: unit,
-            attributes_json: serialize_attributes(attrs),
-            start_time_unix_nano: start_ns,
-            aggregation_temporality: temporality,
-            flags: flags,
-            description: desc,
-            metadata_json: meta_json,
-            count: count,
-            sum: sum_val,
-            min: min_val,
-            max: max_val,
-            bucket_counts: bucket_counts,
-            explicit_bounds: explicit_bounds,
-            exemplars: exemplars,
-            resource_attributes_json: res_attrs_json,
-            resource_id: res_id,
-            scope_name: scope_name,
-            scope_version: scope_ver,
-            schema_url: schema_url,
-            tenant_id: tenant_id,
-          )
-        end
-      end
-
-      private def decode_exp_histogram_buckets(bytes : Bytes) : {Int32, Array(UInt64)}
-        offset = 0
-        counts = [] of UInt64
-        r = WireReader.new(bytes)
-        r.each_field do |fn, wt|
-          case fn
-          when 1 then offset = r.read_sint32 # ZigZag sint32!
-          when 2
-            if wt == Querious::Flight::Protobuf::WIRE_LEN
-              r.read_packed_uint64s(counts)
-            else
-              counts << r.read_varint
-            end
-          else
-            r.skip(wt)
-          end
-        end
-        {offset, counts}
-      end
-
-      private def decode_exp_histogram_container(
-        bytes : Bytes,
-        service_name : String,
-        name : String,
-        unit : String,
-        desc : String,
-        meta_json : String,
-        res_attrs_json : String,
-        res_id : String,
-        scope_name : String,
-        scope_ver : String,
-        schema_url : String,
-        tenant_id : String,
-        out_points : Array(OtelMetricPoint),
-      ) : Nil
-        dp_blobs = [] of Bytes
-        temporality = 0
-        r = WireReader.new(bytes)
-        r.each_field do |fn, wt|
-          case fn
-          when 1 then dp_blobs << r.read_bytes
-          when 2 then temporality = r.read_int32
-          else        r.skip(wt)
-          end
-        end
-
-        dp_blobs.each do |blob|
-          start_ns = 0_i64
-          time_ns = 0_i64
-          count = 0_u64
-          sum_val : Float64? = nil
-          scale = 0
-          zero_count = 0_u64
-          pos_offset = 0
-          pos_counts = [] of UInt64
-          neg_offset = 0
-          neg_counts = [] of UInt64
-          flags = 0_u32
-          min_val : Float64? = nil
-          max_val : Float64? = nil
-          zero_threshold : Float64? = nil
-          exemplars = [] of OtelExemplar
-          attrs = {} of String => JSON::Any
-
-          dr = WireReader.new(blob)
-          dr.each_field do |dfn, dwt|
-            case dfn
-            when 1
-              k, v = decode_key_value(dr.read_bytes)
-              attrs[k] = v unless k.empty?
-            when  2 then start_ns = dr.read_fixed64.to_i64!
-            when  3 then time_ns = dr.read_fixed64.to_i64!
-            when  4 then count = dr.read_fixed64
-            when  5 then sum_val = dr.read_double
-            when  6 then scale = dr.read_sint32 # ZigZag sint32!
-            when  7 then zero_count = dr.read_fixed64
-            when  8 then pos_offset, pos_counts = decode_exp_histogram_buckets(dr.read_bytes)
-            when  9 then neg_offset, neg_counts = decode_exp_histogram_buckets(dr.read_bytes)
-            when 10 then flags = dr.read_uint32
-            when 11 then exemplars << decode_exemplar(dr.read_bytes)
-            when 12 then min_val = dr.read_double
-            when 13 then max_val = dr.read_double
-            when 14 then zero_threshold = dr.read_double
-            else         dr.skip(dwt)
-            end
-          end
-
-          out_points << OtelMetricPoint.new(
-            time_unix_nano: time_ns,
-            service_name: service_name,
-            name: name,
-            metric_type: "exponential_histogram",
-            value: sum_val || count.to_f64,
-            unit: unit,
-            attributes_json: serialize_attributes(attrs),
-            start_time_unix_nano: start_ns,
-            aggregation_temporality: temporality,
-            flags: flags,
-            description: desc,
-            metadata_json: meta_json,
-            count: count,
-            sum: sum_val,
-            min: min_val,
-            max: max_val,
-            scale: scale,
-            zero_count: zero_count,
-            zero_threshold: zero_threshold,
-            positive_offset: pos_offset,
-            positive_bucket_counts: pos_counts,
-            negative_offset: neg_offset,
-            negative_bucket_counts: neg_counts,
-            exemplars: exemplars,
-            resource_attributes_json: res_attrs_json,
-            resource_id: res_id,
-            scope_name: scope_name,
-            scope_version: scope_ver,
-            schema_url: schema_url,
-            tenant_id: tenant_id,
-          )
-        end
-      end
-
-      private def decode_summary_container(
-        bytes : Bytes,
-        service_name : String,
-        name : String,
-        unit : String,
-        desc : String,
-        meta_json : String,
-        res_attrs_json : String,
-        res_id : String,
-        scope_name : String,
-        scope_ver : String,
-        schema_url : String,
-        tenant_id : String,
-        out_points : Array(OtelMetricPoint),
-      ) : Nil
-        r = WireReader.new(bytes)
-        r.each_field do |fn, wt|
-          if fn == 1 && wt == Querious::Flight::Protobuf::WIRE_LEN
-            start_ns = 0_i64
-            time_ns = 0_i64
-            count = 0_u64
-            sum_val : Float64? = nil
-            flags = 0_u32
-            quantiles = [] of OtelSummaryQuantile
-            attrs = {} of String => JSON::Any
-
-            dr = WireReader.new(r.read_bytes)
-            dr.each_field do |dfn, dwt|
-              case dfn
-              when 2 then start_ns = dr.read_fixed64.to_i64!
-              when 3 then time_ns = dr.read_fixed64.to_i64!
-              when 4 then count = dr.read_fixed64
-              when 5 then sum_val = dr.read_double
-              when 6
-                q = 0.0
-                v = 0.0
-                qr = WireReader.new(dr.read_bytes)
-                qr.each_field do |qfn, qwt|
-                  case qfn
-                  when 1 then q = qr.read_double
-                  when 2 then v = qr.read_double
-                  else        qr.skip(qwt)
-                  end
-                end
-                quantiles << OtelSummaryQuantile.new(q, v)
-              when 7
-                k, v = decode_key_value(dr.read_bytes)
-                attrs[k] = v unless k.empty?
-              when 8 then flags = dr.read_uint32
-              else        dr.skip(dwt)
-              end
-            end
-
-            out_points << OtelMetricPoint.new(
-              time_unix_nano: time_ns,
-              service_name: service_name,
-              name: name,
-              metric_type: "summary",
-              value: sum_val || count.to_f64,
-              unit: unit,
-              attributes_json: serialize_attributes(attrs),
-              start_time_unix_nano: start_ns,
-              flags: flags,
-              description: desc,
-              metadata_json: meta_json,
-              count: count,
-              sum: sum_val,
-              quantile_values: quantiles,
-              resource_attributes_json: res_attrs_json,
-              resource_id: res_id,
-              scope_name: scope_name,
-              scope_version: scope_ver,
-              schema_url: schema_url,
-              tenant_id: tenant_id,
-            )
-          else
-            r.skip(wt)
-          end
-        end
-      end
-
       # ------------------------------------------------------------------
       # Private Protobuf Helpers: Traces
       # ------------------------------------------------------------------
 
       private def encode_traces_into(
-        w : Querious::Flight::Protobuf::FastWriterRef,
+        w : ::Protobuf::FastWriterRef,
         spans : Array(OtelSpan),
         scratch : TraceEncodeScratch,
       ) : Nil
@@ -3726,7 +2761,7 @@ module Querious
       end
 
       private def encode_resource_spans_range(
-        w : Querious::Flight::Protobuf::FastWriterRef,
+        w : ::Protobuf::FastWriterRef,
         service_name : String,
         spans_ptr : Pointer(OtelSpan),
         start_idx : Int32,
@@ -3759,7 +2794,7 @@ module Querious
       end
 
       private def encode_resource_spans_indices(
-        w : Querious::Flight::Protobuf::FastWriterRef,
+        w : ::Protobuf::FastWriterRef,
         service_name : String,
         spans_ptr : Pointer(OtelSpan),
         indices : Array(Int32),
@@ -3788,7 +2823,7 @@ module Querious
       end
 
       private def encode_resource_fast(
-        w : Querious::Flight::Protobuf::FastWriterRef,
+        w : ::Protobuf::FastWriterRef,
         service_name : String,
         resource_attrs_json : String,
         scratch : TraceEncodeScratch,
@@ -3802,7 +2837,7 @@ module Querious
       end
 
       private def encode_scope_fast(
-        w : Querious::Flight::Protobuf::FastWriterRef,
+        w : ::Protobuf::FastWriterRef,
         name : String,
         version : String,
         attrs_json : String,
@@ -3818,7 +2853,7 @@ module Querious
 
       @[AlwaysInline]
       private def encode_span_fast(
-        w : Querious::Flight::Protobuf::FastWriterRef,
+        w : ::Protobuf::FastWriterRef,
         sp : Pointer(OtelSpan),
         scratch : TraceEncodeScratch,
       ) : Nil
@@ -3899,7 +2934,7 @@ module Querious
 
       @[AlwaysInline]
       private def write_hex_bytes_field(
-        w : Querious::Flight::Protobuf::FastWriterRef,
+        w : ::Protobuf::FastWriterRef,
         field_num : Int32,
         hex : String,
       ) : Nil
@@ -3911,7 +2946,7 @@ module Querious
           w.ensure_capacity(saved + 12 + out_len)
           if field_num < 16 && out_len < 128
             dst_hdr = w.ptr + saved
-            dst_hdr[0] = ((field_num << 3) | Querious::Flight::Protobuf::WIRE_LEN).to_u8
+            dst_hdr[0] = ((field_num << 3) | ::Protobuf::WIRE_LEN).to_u8
             dst_hdr[1] = out_len.to_u8
             dst = dst_hdr + 2
             src = hex.to_unsafe
@@ -3932,7 +2967,7 @@ module Querious
             w.write_bytes_ptr_field(field_num, src, n)
             return
           end
-          w.write_tag(field_num, Querious::Flight::Protobuf::WIRE_LEN)
+          w.write_tag(field_num, ::Protobuf::WIRE_LEN)
           w.write_varint(out_len.to_u64)
           dst = w.reserve_tail(out_len)
           src = hex.to_unsafe
@@ -3957,7 +2992,7 @@ module Querious
 
       @[AlwaysInline]
       private def encode_span_attributes_cached(
-        w : Querious::Flight::Protobuf::FastWriterRef,
+        w : ::Protobuf::FastWriterRef,
         field_num : Int32,
         attrs_json : String,
         scratch : TraceEncodeScratch,
@@ -3991,21 +3026,21 @@ module Querious
 
       @[AlwaysInline]
       private def write_kv_string_fast(
-        w : Querious::Flight::Protobuf::FastWriterRef,
+        w : ::Protobuf::FastWriterRef,
         field_num : Int32,
         k_ptr : Pointer(UInt8),
         k_len : Int32,
         v_ptr : Pointer(UInt8),
         v_len : Int32,
       ) : Nil
-        v_vsz = Querious::Flight::Protobuf.varint_size(v_len.to_u64)
+        v_vsz = ::Protobuf.varint_size(v_len.to_u64)
         any_len = 1 + v_vsz + v_len
-        any_vsz = Querious::Flight::Protobuf.varint_size(any_len.to_u64)
-        k_total = k_len > 0 ? (1 + Querious::Flight::Protobuf.varint_size(k_len.to_u64) + k_len) : 0
+        any_vsz = ::Protobuf.varint_size(any_len.to_u64)
+        k_total = k_len > 0 ? (1 + ::Protobuf.varint_size(k_len.to_u64) + k_len) : 0
         kv_len = k_total + 1 + any_vsz + any_len
 
         w.ensure_capacity(w.len + 15 + kv_len)
-        w.write_tag(field_num, Querious::Flight::Protobuf::WIRE_LEN)
+        w.write_tag(field_num, ::Protobuf::WIRE_LEN)
         w.write_varint(kv_len.to_u64)
         if k_len > 0
           w.write_byte(0x0A_u8) # field 1, WIRE_LEN
@@ -4146,7 +3181,7 @@ module Querious
       # Zero-allocation streaming JSON object -> OTLP `repeated KeyValue` protobuf encoder.
       # Returns `true` if `check_service_name` is set and a `"service.name"` key was encoded.
       private def encode_json_attributes_fast(
-        w : Querious::Flight::Protobuf::FastWriterRef,
+        w : ::Protobuf::FastWriterRef,
         field_num : Int32,
         attributes_json : String,
         unescape_buf : NativeByteBuffer,
@@ -4221,7 +3256,7 @@ module Querious
 
       @[AlwaysInline]
       private def encode_json_kv_entry_fast(
-        w : Querious::Flight::Protobuf::FastWriterRef,
+        w : ::Protobuf::FastWriterRef,
         field_num : Int32,
         k_ptr : Pointer(UInt8),
         k_len : Int32,
@@ -4250,7 +3285,7 @@ module Querious
       end
 
       private def encode_json_any_value_fast(
-        w : Querious::Flight::Protobuf::FastWriterRef,
+        w : ::Protobuf::FastWriterRef,
         field_num : Int32,
         ptr : Pointer(UInt8),
         len : Int32,
@@ -4265,10 +3300,10 @@ module Querious
         when '"'.ord.to_u8
           v_ptr, v_len, next_pos, ok = scan_json_string(ptr, len, pos, unescape_buf)
           return {next_pos, false} unless ok
-          v_vsz = Querious::Flight::Protobuf.varint_size(v_len.to_u64)
+          v_vsz = ::Protobuf.varint_size(v_len.to_u64)
           any_len = 1 + v_vsz + v_len
           w.ensure_capacity(w.len + 15 + any_len)
-          w.write_tag(field_num, Querious::Flight::Protobuf::WIRE_LEN)
+          w.write_tag(field_num, ::Protobuf::WIRE_LEN)
           w.write_varint(any_len.to_u64)
           w.write_byte(0x0A_u8) # field 1 (string_value), WIRE_LEN
           w.write_varint(v_len.to_u64)
@@ -4277,7 +3312,7 @@ module Querious
         when 't'.ord.to_u8
           if pos + 4 <= len && ptr[pos + 1] == 'r'.ord.to_u8 && ptr[pos + 2] == 'u'.ord.to_u8 && ptr[pos + 3] == 'e'.ord.to_u8
             w.ensure_capacity(w.len + 8)
-            w.write_tag(field_num, Querious::Flight::Protobuf::WIRE_LEN)
+            w.write_tag(field_num, ::Protobuf::WIRE_LEN)
             w.write_byte(0x02_u8)
             w.write_byte(0x10_u8) # field 2 (bool_value), WIRE_VARINT
             w.write_byte(0x01_u8)
@@ -4289,7 +3324,7 @@ module Querious
           if pos + 5 <= len && ptr[pos + 1] == 'a'.ord.to_u8 && ptr[pos + 2] == 'l'.ord.to_u8 &&
              ptr[pos + 3] == 's'.ord.to_u8 && ptr[pos + 4] == 'e'.ord.to_u8
             w.ensure_capacity(w.len + 8)
-            w.write_tag(field_num, Querious::Flight::Protobuf::WIRE_LEN)
+            w.write_tag(field_num, ::Protobuf::WIRE_LEN)
             w.write_byte(0x02_u8)
             w.write_byte(0x10_u8) # field 2 (bool_value), WIRE_VARINT
             w.write_byte(0x00_u8)
@@ -4300,7 +3335,7 @@ module Querious
         when 'n'.ord.to_u8
           if pos + 4 <= len && ptr[pos + 1] == 'u'.ord.to_u8 && ptr[pos + 2] == 'l'.ord.to_u8 && ptr[pos + 3] == 'l'.ord.to_u8
             w.ensure_capacity(w.len + 8)
-            w.write_tag(field_num, Querious::Flight::Protobuf::WIRE_LEN)
+            w.write_tag(field_num, ::Protobuf::WIRE_LEN)
             w.write_byte(0x02_u8)
             w.write_byte(0x0A_u8) # field 1 (string_value = ""), WIRE_LEN
             w.write_byte(0x00_u8)
@@ -4432,9 +3467,9 @@ module Querious
 
           if !is_float && !overflow && (neg ? val <= 9223372036854775808_u64 : val <= 9223372036854775807_u64)
             u_val = neg ? (0_u64 &- val) : val
-            vsz = Querious::Flight::Protobuf.varint_size(u_val)
+            vsz = ::Protobuf.varint_size(u_val)
             w.ensure_capacity(w.len + 16)
-            w.write_tag(field_num, Querious::Flight::Protobuf::WIRE_LEN)
+            w.write_tag(field_num, ::Protobuf::WIRE_LEN)
             w.write_byte((1 + vsz).to_u8)
             w.write_byte(0x18_u8) # field 3 (int_value), WIRE_VARINT
             w.write_varint(u_val)
@@ -4444,7 +3479,7 @@ module Querious
             return {pos, false} unless f
             bits = f.unsafe_as(UInt64)
             w.ensure_capacity(w.len + 16)
-            w.write_tag(field_num, Querious::Flight::Protobuf::WIRE_LEN)
+            w.write_tag(field_num, ::Protobuf::WIRE_LEN)
             w.write_byte(0x09_u8)
             w.write_byte(0x21_u8) # field 4 (double_value), WIRE_FIXED64
             dst = w.reserve_tail(8)
@@ -4453,66 +3488,6 @@ module Querious
             {pos, true}
           end
         end
-      end
-
-      private def encode_resource_spans(service_name : String, spans : Array(OtelSpan)) : Bytes
-        w = WireWriter.new
-        first = spans[0]
-        res_bytes = encode_resource(service_name, first.resource_attributes_json)
-        w.write_message_field(1, res_bytes) unless res_bytes.empty?
-
-        sw = WireWriter.new
-        scope_bytes = encode_scope(first.scope_name, first.scope_version, first.scope_attributes_json)
-        sw.write_message_field(1, scope_bytes) unless scope_bytes.empty?
-        spans.each do |sp|
-          sw.write_message_field(2, encode_span(sp))
-        end
-        sw.write_string_field(3, first.schema_url) unless first.schema_url.empty?
-        w.write_message_field(2, sw.to_slice)
-        w.write_string_field(3, first.schema_url) unless first.schema_url.empty?
-        w.to_slice
-      end
-
-      private def encode_span(sp : OtelSpan) : Bytes
-        w = WireWriter.new
-        w.write_bytes_field(1, hex_to_bytes(sp.trace_id)) unless sp.trace_id.empty?
-        w.write_bytes_field(2, hex_to_bytes(sp.span_id)) unless sp.span_id.empty?
-        w.write_string_field(3, sp.trace_state) unless sp.trace_state.empty?
-        w.write_bytes_field(4, hex_to_bytes(sp.parent_span_id)) unless sp.parent_span_id.empty?
-        w.write_string_field(5, sp.name)
-        w.write_varint_field(6, sp.kind) if sp.kind != 0
-        w.write_fixed64_field(7, sp.start_time_unix_nano)
-        w.write_fixed64_field(8, sp.end_time_unix_nano)
-        encode_attributes_json_fields(w, 9, sp.attributes_json)
-        w.write_varint_field(10, sp.dropped_attributes_count) if sp.dropped_attributes_count > 0
-        sp.events.each do |ev|
-          ew = WireWriter.new
-          ew.write_fixed64_field(1, ev.time_unix_nano)
-          ew.write_string_field(2, ev.name)
-          encode_attributes_json_fields(ew, 3, ev.attributes_json)
-          ew.write_varint_field(4, ev.dropped_attributes_count) if ev.dropped_attributes_count > 0
-          w.write_message_field(11, ew.to_slice)
-        end
-        w.write_varint_field(12, sp.dropped_events_count) if sp.dropped_events_count > 0
-        sp.links.each do |lk|
-          lw = WireWriter.new
-          lw.write_bytes_field(1, hex_to_bytes(lk.trace_id)) unless lk.trace_id.empty?
-          lw.write_bytes_field(2, hex_to_bytes(lk.span_id)) unless lk.span_id.empty?
-          lw.write_string_field(3, lk.trace_state) unless lk.trace_state.empty?
-          encode_attributes_json_fields(lw, 4, lk.attributes_json)
-          lw.write_varint_field(5, lk.dropped_attributes_count) if lk.dropped_attributes_count > 0
-          lw.write_fixed32_field(6, lk.flags) if lk.flags > 0
-          w.write_message_field(13, lw.to_slice)
-        end
-        w.write_varint_field(14, sp.dropped_links_count) if sp.dropped_links_count > 0
-        if sp.status_code != 0 || !sp.status_message.empty?
-          stw = WireWriter.new
-          stw.write_string_field(2, sp.status_message) unless sp.status_message.empty?
-          stw.write_varint_field(3, sp.status_code) if sp.status_code != 0
-          w.write_message_field(15, stw.to_slice)
-        end
-        w.write_fixed32_field(16, sp.flags) if sp.flags > 0
-        w.to_slice
       end
 
       private def decode_resource_spans_fast(
@@ -4527,11 +3502,11 @@ module Querious
         scope_spans_slices = scratch.scope_slices
         scope_spans_slices.clear
 
-        cur = ProtoCursor.new(bytes)
+        cur = ::Protobuf::SliceReader.new(bytes)
         while cur.remaining?
           tag = cur.read_varint
           fn = (tag >> 3).to_i32
-          wt = (tag & 0x07_u64).to_i32
+          wt = (tag & 0x07_u64).to_u8
           case fn
           when 1 then service_name, res_attrs_json = decode_resource_fast(cur.read_slice, scratch)
           when 2 then scope_spans_slices << cur.read_slice
@@ -4548,11 +3523,11 @@ module Querious
           ss_schema_url = rs_schema_url
           span_slices.clear
 
-          sc = ProtoCursor.new(blob)
+          sc = ::Protobuf::SliceReader.new(blob)
           while sc.remaining?
             tag = sc.read_varint
             sfn = (tag >> 3).to_i32
-            swt = (tag & 0x07_u64).to_i32
+            swt = (tag & 0x07_u64).to_u8
             case sfn
             when 1 then scope_name, scope_ver, scope_attrs_json = decode_scope_fast(sc.read_slice, scratch)
             when 2 then span_slices << sc.read_slice
@@ -4597,11 +3572,11 @@ module Querious
         attr_count = 0
         attr_io = scratch.attr_io
 
-        cur = ProtoCursor.new(bytes)
+        cur = ::Protobuf::SliceReader.new(bytes)
         while cur.remaining?
           tag = cur.read_varint
           fn = (tag >> 3).to_i32
-          wt = (tag & 0x07_u64).to_i32
+          wt = (tag & 0x07_u64).to_u8
           case fn
           when 1 then trace_id = scratch.hex_trace_id(cur.read_slice)
           when 2 then span_id = fast_hexstring(cur.read_slice)
@@ -4630,11 +3605,11 @@ module Querious
             lk_list << decode_span_link_fast(cur.read_slice, scratch)
           when 14 then dropped_links = cur.read_uint32
           when 15
-            st = ProtoCursor.new(cur.read_slice)
+            st = ::Protobuf::SliceReader.new(cur.read_slice)
             while st.remaining?
               stag = st.read_varint
               sfn = (stag >> 3).to_i32
-              swt = (stag & 0x07_u64).to_i32
+              swt = (stag & 0x07_u64).to_u8
               case sfn
               when 2 then status_msg = st.read_string
               when 3 then status_code = st.read_int32
@@ -4710,11 +3685,11 @@ module Querious
         val_slice = Bytes.empty
         has_val = false
 
-        cur = ProtoCursor.new(bytes)
+        cur = ::Protobuf::SliceReader.new(bytes)
         while cur.remaining?
           tag = cur.read_varint
           fn = (tag >> 3).to_i32
-          wt = (tag & 0x07_u64).to_i32
+          wt = (tag & 0x07_u64).to_u8
           case fn
           when 1 then key_slice = cur.read_slice
           when 2
@@ -4744,11 +3719,11 @@ module Querious
         end
 
         written = false
-        cur = ProtoCursor.new(bytes)
+        cur = ::Protobuf::SliceReader.new(bytes)
         while cur.remaining?
           tag = cur.read_varint
           fn = (tag >> 3).to_i32
-          wt = (tag & 0x07_u64).to_i32
+          wt = (tag & 0x07_u64).to_u8
           case fn
           when 1
             append_json_string_bytes(cur.read_slice, io)
@@ -4774,12 +3749,12 @@ module Querious
           when 5
             io.write_byte('['.ord.to_u8)
             first = true
-            ac = ProtoCursor.new(cur.read_slice)
+            ac = ::Protobuf::SliceReader.new(cur.read_slice)
             while ac.remaining?
               atag = ac.read_varint
               afn = (atag >> 3).to_i32
-              awt = (atag & 0x07_u64).to_i32
-              if afn == 1 && awt == Querious::Flight::Protobuf::WIRE_LEN
+              awt = (atag & 0x07_u64).to_u8
+              if afn == 1 && awt == ::Protobuf::WIRE_LEN
                 io.write_byte(','.ord.to_u8) unless first
                 append_any_value_json(ac.read_slice, io)
                 first = false
@@ -4793,12 +3768,12 @@ module Querious
           when 6
             io.write_byte('{'.ord.to_u8)
             count = 0
-            kc = ProtoCursor.new(cur.read_slice)
+            kc = ::Protobuf::SliceReader.new(cur.read_slice)
             while kc.remaining?
               ktag = kc.read_varint
               kfn = (ktag >> 3).to_i32
-              kwt = (ktag & 0x07_u64).to_i32
-              if kfn == 1 && kwt == Querious::Flight::Protobuf::WIRE_LEN
+              kwt = (ktag & 0x07_u64).to_u8
+              if kfn == 1 && kwt == ::Protobuf::WIRE_LEN
                 if append_kv_json(kc.read_slice, io, count > 0)
                   count += 1
                 end
@@ -4849,11 +3824,11 @@ module Querious
         dropped = 0_u32
         aio = scratch.sub_attr_io
         attr_count = 0
-        cur = ProtoCursor.new(bytes)
+        cur = ::Protobuf::SliceReader.new(bytes)
         while cur.remaining?
           tag = cur.read_varint
           fn = (tag >> 3).to_i32
-          wt = (tag & 0x07_u64).to_i32
+          wt = (tag & 0x07_u64).to_u8
           case fn
           when 1 then time_ns = cur.read_fixed64.to_i64!
           when 2 then name = cur.read_string
@@ -4884,11 +3859,11 @@ module Querious
         flags = 0_u32
         aio = scratch.sub_attr_io
         attr_count = 0
-        cur = ProtoCursor.new(bytes)
+        cur = ::Protobuf::SliceReader.new(bytes)
         while cur.remaining?
           tag = cur.read_varint
           fn = (tag >> 3).to_i32
-          wt = (tag & 0x07_u64).to_i32
+          wt = (tag & 0x07_u64).to_u8
           case fn
           when 1 then trace_id = fast_hexstring(cur.read_slice)
           when 2 then span_id = fast_hexstring(cur.read_slice)
@@ -4911,177 +3886,6 @@ module Querious
                        "{}"
                      end
         OtelSpanLink.new(trace_id, span_id, trace_state, attrs_json, dropped, flags)
-      end
-
-      private def decode_resource_spans(bytes : Bytes, out_spans : Array(OtelSpan), tenant_id : String) : Nil
-        service_name = ""
-        res_attrs_json = "{}"
-        rs_schema_url = ""
-        scope_spans_blobs = [] of Bytes
-
-        r = WireReader.new(bytes)
-        r.each_field do |fn, wt|
-          case fn
-          when 1 then service_name, res_attrs_json = decode_resource(r.read_bytes)
-          when 2 then scope_spans_blobs << r.read_bytes
-          when 3 then rs_schema_url = r.read_string
-          else        r.skip(wt)
-          end
-        end
-
-        scope_spans_blobs.each do |blob|
-          scope_name = ""
-          scope_ver = ""
-          scope_attrs_json = "{}"
-          ss_schema_url = rs_schema_url
-          span_blobs = [] of Bytes
-          sr = WireReader.new(blob)
-          sr.each_field do |sfn, swt|
-            case sfn
-            when 1 then scope_name, scope_ver, scope_attrs_json = decode_scope(sr.read_bytes)
-            when 2 then span_blobs << sr.read_bytes
-            when 3 then ss_schema_url = sr.read_string
-            else        sr.skip(swt)
-            end
-          end
-
-          span_blobs.each do |sb|
-            out_spans << decode_span(sb, service_name, res_attrs_json, scope_name, scope_ver, scope_attrs_json, ss_schema_url, tenant_id)
-          end
-        end
-      end
-
-      private def decode_span(
-        bytes : Bytes,
-        service_name : String,
-        res_attrs_json : String,
-        scope_name : String,
-        scope_ver : String,
-        scope_attrs_json : String,
-        schema_url : String,
-        tenant_id : String,
-      ) : OtelSpan
-        trace_id = ""
-        span_id = ""
-        trace_state = ""
-        parent_span_id = ""
-        name = ""
-        kind = 0
-        start_ns = 0_i64
-        end_ns = 0_i64
-        status_code = 0
-        status_msg = ""
-        flags = 0_u32
-        dropped_attrs = 0_u32
-        dropped_events = 0_u32
-        dropped_links = 0_u32
-        events = [] of OtelSpanEvent
-        links = [] of OtelSpanLink
-        attrs = {} of String => JSON::Any
-
-        r = WireReader.new(bytes)
-        r.each_field do |fn, wt|
-          case fn
-          when 1 then trace_id = r.read_bytes.hexstring
-          when 2 then span_id = r.read_bytes.hexstring
-          when 3 then trace_state = r.read_string
-          when 4 then parent_span_id = r.read_bytes.hexstring
-          when 5 then name = r.read_string
-          when 6 then kind = r.read_int32
-          when 7 then start_ns = r.read_fixed64.to_i64!
-          when 8 then end_ns = r.read_fixed64.to_i64!
-          when 9
-            k, v = decode_key_value(r.read_bytes)
-            attrs[k] = v unless k.empty?
-          when 10 then dropped_attrs = r.read_uint32
-          when 11 then events << decode_span_event(r.read_bytes)
-          when 12 then dropped_events = r.read_uint32
-          when 13 then links << decode_span_link(r.read_bytes)
-          when 14 then dropped_links = r.read_uint32
-          when 15
-            sr = WireReader.new(r.read_bytes)
-            sr.each_field do |sfn, swt|
-              case sfn
-              when 2 then status_msg = sr.read_string
-              when 3 then status_code = sr.read_int32
-              else        sr.skip(swt)
-              end
-            end
-          when 16 then flags = r.read_fixed32
-          else         r.skip(wt)
-          end
-        end
-
-        OtelSpan.new(
-          start_time_unix_nano: start_ns,
-          end_time_unix_nano: end_ns,
-          service_name: service_name,
-          trace_id: trace_id,
-          span_id: span_id,
-          parent_span_id: parent_span_id,
-          name: name,
-          status_code: status_code,
-          attributes_json: serialize_attributes(attrs),
-          status_message: status_msg,
-          trace_state: trace_state,
-          flags: flags,
-          kind: kind,
-          events: events,
-          links: links,
-          schema_url: schema_url,
-          dropped_attributes_count: dropped_attrs,
-          dropped_events_count: dropped_events,
-          dropped_links_count: dropped_links,
-          resource_attributes_json: res_attrs_json,
-          scope_name: scope_name,
-          scope_version: scope_ver,
-          scope_attributes_json: scope_attrs_json,
-          tenant_id: tenant_id,
-        )
-      end
-
-      private def decode_span_event(bytes : Bytes) : OtelSpanEvent
-        time_ns = 0_i64
-        name = ""
-        attrs = {} of String => JSON::Any
-        dropped = 0_u32
-        r = WireReader.new(bytes)
-        r.each_field do |fn, wt|
-          case fn
-          when 1 then time_ns = r.read_fixed64.to_i64!
-          when 2 then name = r.read_string
-          when 3
-            k, v = decode_key_value(r.read_bytes)
-            attrs[k] = v unless k.empty?
-          when 4 then dropped = r.read_uint32
-          else        r.skip(wt)
-          end
-        end
-        OtelSpanEvent.new(time_ns, name, serialize_attributes(attrs), dropped)
-      end
-
-      private def decode_span_link(bytes : Bytes) : OtelSpanLink
-        trace_id = ""
-        span_id = ""
-        trace_state = ""
-        attrs = {} of String => JSON::Any
-        dropped = 0_u32
-        flags = 0_u32
-        r = WireReader.new(bytes)
-        r.each_field do |fn, wt|
-          case fn
-          when 1 then trace_id = r.read_bytes.hexstring
-          when 2 then span_id = r.read_bytes.hexstring
-          when 3 then trace_state = r.read_string
-          when 4
-            k, v = decode_key_value(r.read_bytes)
-            attrs[k] = v unless k.empty?
-          when 5 then dropped = r.read_uint32
-          when 6 then flags = r.read_fixed32
-          else        r.skip(wt)
-          end
-        end
-        OtelSpanLink.new(trace_id, span_id, trace_state, serialize_attributes(attrs), dropped, flags)
       end
 
       # ------------------------------------------------------------------
@@ -5126,395 +3930,6 @@ module Querious
           {"bytes", JSON::Any.new(by.as_s? || "")}
         else
           {"empty", JSON::Any.new("")}
-        end
-      end
-
-      private def parse_structured_any_value_json(node : JSON::Any?) : {String, String, String}
-        kind, val = parse_any_value_typed_json(node)
-        return {"empty", "", ""} if kind == "empty"
-        {kind, any_to_string(val), val.to_json}
-      end
-
-      private def parse_severity_number_json(node : JSON::Any?) : Int32
-        return 0 unless node
-        case raw = node.raw
-        when Int64  then raw.to_i32
-        when String then parse_severity_enum(raw)
-        else             0
-        end
-      end
-
-      private def parse_severity_enum(name : String) : Int32
-        return name.to_i32 if name.to_i32?
-        case name.upcase
-        when "SEVERITY_NUMBER_TRACE"  then 1
-        when "SEVERITY_NUMBER_TRACE2" then 2
-        when "SEVERITY_NUMBER_TRACE3" then 3
-        when "SEVERITY_NUMBER_TRACE4" then 4
-        when "SEVERITY_NUMBER_DEBUG"  then 5
-        when "SEVERITY_NUMBER_DEBUG2" then 6
-        when "SEVERITY_NUMBER_DEBUG3" then 7
-        when "SEVERITY_NUMBER_DEBUG4" then 8
-        when "SEVERITY_NUMBER_INFO"   then 9
-        when "SEVERITY_NUMBER_INFO2"  then 10
-        when "SEVERITY_NUMBER_INFO3"  then 11
-        when "SEVERITY_NUMBER_INFO4"  then 12
-        when "SEVERITY_NUMBER_WARN"   then 13
-        when "SEVERITY_NUMBER_WARN2"  then 14
-        when "SEVERITY_NUMBER_WARN3"  then 15
-        when "SEVERITY_NUMBER_WARN4"  then 16
-        when "SEVERITY_NUMBER_ERROR"  then 17
-        when "SEVERITY_NUMBER_ERROR2" then 18
-        when "SEVERITY_NUMBER_ERROR3" then 19
-        when "SEVERITY_NUMBER_ERROR4" then 20
-        when "SEVERITY_NUMBER_FATAL"  then 21
-        when "SEVERITY_NUMBER_FATAL2" then 22
-        when "SEVERITY_NUMBER_FATAL3" then 23
-        when "SEVERITY_NUMBER_FATAL4" then 24
-        else                               0
-        end
-      end
-
-      private def parse_span_kind_json(node : JSON::Any?) : Int32
-        return 0 unless node
-        case raw = node.raw
-        when Int64 then raw.to_i32
-        when String
-          return raw.to_i32 if raw.to_i32?
-          case raw.upcase
-          when "SPAN_KIND_INTERNAL" then 1
-          when "SPAN_KIND_SERVER"   then 2
-          when "SPAN_KIND_CLIENT"   then 3
-          when "SPAN_KIND_PRODUCER" then 4
-          when "SPAN_KIND_CONSUMER" then 5
-          else                           0
-          end
-        else 0
-        end
-      end
-
-      private def parse_temporality_json(node : JSON::Any?) : Int32
-        return 0 unless node
-        case raw = node.raw
-        when Int64 then raw.to_i32
-        when String
-          return raw.to_i32 if raw.to_i32?
-          case raw.upcase
-          when "AGGREGATION_TEMPORALITY_DELTA"      then AGGREGATION_TEMPORALITY_DELTA
-          when "AGGREGATION_TEMPORALITY_CUMULATIVE" then AGGREGATION_TEMPORALITY_CUMULATIVE
-          else                                           AGGREGATION_TEMPORALITY_UNSPECIFIED
-          end
-        else 0
-        end
-      end
-
-      private def parse_status_code_json(status_node : JSON::Any?) : Int32
-        return 0 unless status_node
-        code = status_node["code"]?
-        return 0 unless code
-        case raw = code.raw
-        when Int64 then raw.to_i32
-        when String
-          return raw.to_i32 if raw.to_i32?
-          case raw.upcase
-          when "STATUS_CODE_OK"    then 1
-          when "STATUS_CODE_ERROR" then 2
-          else                          0
-          end
-        else 0
-        end
-      end
-
-      private def parse_span_events_json(node : JSON::Any?) : Array(OtelSpanEvent)
-        arr = node.try(&.as_a?)
-        return [] of OtelSpanEvent unless arr
-        arr.map do |ev|
-          OtelSpanEvent.new(
-            time_unix_nano: parse_json_i64(ev["timeUnixNano"]?),
-            name: ev["name"]?.try(&.as_s?) || "",
-            attributes_json: parse_attributes_json(ev["attributes"]?),
-            dropped_attributes_count: parse_json_u32(ev["droppedAttributesCount"]?),
-          )
-        end
-      end
-
-      private def parse_span_links_json(node : JSON::Any?) : Array(OtelSpanLink)
-        arr = node.try(&.as_a?)
-        return [] of OtelSpanLink unless arr
-        arr.map do |lk|
-          OtelSpanLink.new(
-            trace_id: lk["traceId"]?.try(&.as_s?) || "",
-            span_id: lk["spanId"]?.try(&.as_s?) || "",
-            trace_state: lk["traceState"]?.try(&.as_s?) || "",
-            attributes_json: parse_attributes_json(lk["attributes"]?),
-            dropped_attributes_count: parse_json_u32(lk["droppedAttributesCount"]?),
-            flags: parse_json_u32(lk["flags"]?),
-          )
-        end
-      end
-
-      private def parse_exemplars_json(node : JSON::Any?) : Array(OtelExemplar)
-        arr = node.try(&.as_a?)
-        return [] of OtelExemplar unless arr
-        arr.map do |ex|
-          val = if ad = ex["asDouble"]?
-                  parse_json_f64(ad)
-                elsif ai = ex["asInt"]?
-                  parse_json_i64(ai).to_f64
-                else
-                  0.0
-                end
-          OtelExemplar.new(
-            time_unix_nano: parse_json_i64(ex["timeUnixNano"]?),
-            value: val,
-            trace_id: ex["traceId"]?.try(&.as_s?) || "",
-            span_id: ex["spanId"]?.try(&.as_s?) || "",
-            filtered_attributes_json: parse_attributes_json(ex["filteredAttributes"]?),
-          )
-        end
-      end
-
-      private def decode_number_data_points_json(
-        dps_node : JSON::Any?,
-        service_name : String,
-        name : String,
-        metric_type : String,
-        unit : String,
-        desc : String,
-        meta_json : String,
-        temporality : Int32,
-        is_monotonic : Bool,
-        res_attrs_json : String,
-        res_id : String,
-        scope_name : String,
-        scope_ver : String,
-        schema_url : String,
-        tenant_id : String,
-        out_points : Array(OtelMetricPoint),
-      ) : Nil
-        arr = dps_node.try(&.as_a?)
-        return unless arr
-
-        arr.each do |dp|
-          time_ns = parse_json_i64(dp["timeUnixNano"]?)
-          start_ns = parse_json_i64(dp["startTimeUnixNano"]?)
-          val = if ad = dp["asDouble"]?
-                  parse_json_f64(ad)
-                elsif ai = dp["asInt"]?
-                  parse_json_i64(ai).to_f64
-                else
-                  0.0
-                end
-          attrs = parse_attributes_json(dp["attributes"]?)
-          flags = parse_json_u32(dp["flags"]?)
-          exemplars = parse_exemplars_json(dp["exemplars"]?)
-
-          out_points << OtelMetricPoint.new(
-            time_unix_nano: time_ns,
-            service_name: service_name,
-            name: name,
-            metric_type: metric_type,
-            value: val,
-            unit: unit,
-            attributes_json: attrs,
-            start_time_unix_nano: start_ns,
-            aggregation_temporality: temporality,
-            is_monotonic: is_monotonic,
-            flags: flags,
-            description: desc,
-            metadata_json: meta_json,
-            exemplars: exemplars,
-            resource_attributes_json: res_attrs_json,
-            resource_id: res_id,
-            scope_name: scope_name,
-            scope_version: scope_ver,
-            schema_url: schema_url,
-            tenant_id: tenant_id,
-          )
-        end
-      end
-
-      private def decode_histogram_data_points_json(
-        dps_node : JSON::Any?,
-        service_name : String,
-        name : String,
-        unit : String,
-        desc : String,
-        meta_json : String,
-        temporality : Int32,
-        res_attrs_json : String,
-        res_id : String,
-        scope_name : String,
-        scope_ver : String,
-        schema_url : String,
-        tenant_id : String,
-        out_points : Array(OtelMetricPoint),
-      ) : Nil
-        arr = dps_node.try(&.as_a?)
-        return unless arr
-
-        arr.each do |dp|
-          time_ns = parse_json_i64(dp["timeUnixNano"]?)
-          start_ns = parse_json_i64(dp["startTimeUnixNano"]?)
-          count = parse_json_u64(dp["count"]?)
-          sum_val = dp["sum"]?.try { |s| parse_json_f64(s) }
-          min_val = dp["min"]?.try { |m| parse_json_f64(m) }
-          max_val = dp["max"]?.try { |m| parse_json_f64(m) }
-          bcounts = (dp["bucketCounts"]?.try(&.as_a?) || [] of JSON::Any).map { |v| parse_json_u64(v) }
-          ebounds = (dp["explicitBounds"]?.try(&.as_a?) || [] of JSON::Any).map { |v| parse_json_f64(v) }
-
-          out_points << OtelMetricPoint.new(
-            time_unix_nano: time_ns,
-            service_name: service_name,
-            name: name,
-            metric_type: "histogram",
-            value: sum_val || count.to_f64,
-            unit: unit,
-            attributes_json: parse_attributes_json(dp["attributes"]?),
-            start_time_unix_nano: start_ns,
-            aggregation_temporality: temporality,
-            flags: parse_json_u32(dp["flags"]?),
-            description: desc,
-            metadata_json: meta_json,
-            count: count,
-            sum: sum_val,
-            min: min_val,
-            max: max_val,
-            bucket_counts: bcounts,
-            explicit_bounds: ebounds,
-            exemplars: parse_exemplars_json(dp["exemplars"]?),
-            resource_attributes_json: res_attrs_json,
-            resource_id: res_id,
-            scope_name: scope_name,
-            scope_version: scope_ver,
-            schema_url: schema_url,
-            tenant_id: tenant_id,
-          )
-        end
-      end
-
-      private def decode_exp_histogram_data_points_json(
-        dps_node : JSON::Any?,
-        service_name : String,
-        name : String,
-        unit : String,
-        desc : String,
-        meta_json : String,
-        temporality : Int32,
-        res_attrs_json : String,
-        res_id : String,
-        scope_name : String,
-        scope_ver : String,
-        schema_url : String,
-        tenant_id : String,
-        out_points : Array(OtelMetricPoint),
-      ) : Nil
-        arr = dps_node.try(&.as_a?)
-        return unless arr
-
-        arr.each do |dp|
-          time_ns = parse_json_i64(dp["timeUnixNano"]?)
-          start_ns = parse_json_i64(dp["startTimeUnixNano"]?)
-          count = parse_json_u64(dp["count"]?)
-          sum_val = dp["sum"]?.try { |s| parse_json_f64(s) }
-          min_val = dp["min"]?.try { |m| parse_json_f64(m) }
-          max_val = dp["max"]?.try { |m| parse_json_f64(m) }
-          scale = parse_json_i64(dp["scale"]?).to_i32
-          zero_count = parse_json_u64(dp["zeroCount"]?)
-          zero_thr = dp["zeroThreshold"]?.try { |z| parse_json_f64(z) }
-
-          pos = dp["positive"]?
-          pos_off = pos ? parse_json_i64(pos["offset"]?).to_i32 : 0
-          pos_cnts = pos ? (pos["bucketCounts"]?.try(&.as_a?) || [] of JSON::Any).map { |v| parse_json_u64(v) } : [] of UInt64
-
-          neg = dp["negative"]?
-          neg_off = neg ? parse_json_i64(neg["offset"]?).to_i32 : 0
-          neg_cnts = neg ? (neg["bucketCounts"]?.try(&.as_a?) || [] of JSON::Any).map { |v| parse_json_u64(v) } : [] of UInt64
-
-          out_points << OtelMetricPoint.new(
-            time_unix_nano: time_ns,
-            service_name: service_name,
-            name: name,
-            metric_type: "exponential_histogram",
-            value: sum_val || count.to_f64,
-            unit: unit,
-            attributes_json: parse_attributes_json(dp["attributes"]?),
-            start_time_unix_nano: start_ns,
-            aggregation_temporality: temporality,
-            flags: parse_json_u32(dp["flags"]?),
-            description: desc,
-            metadata_json: meta_json,
-            count: count,
-            sum: sum_val,
-            min: min_val,
-            max: max_val,
-            scale: scale,
-            zero_count: zero_count,
-            zero_threshold: zero_thr,
-            positive_offset: pos_off,
-            positive_bucket_counts: pos_cnts,
-            negative_offset: neg_off,
-            negative_bucket_counts: neg_cnts,
-            exemplars: parse_exemplars_json(dp["exemplars"]?),
-            resource_attributes_json: res_attrs_json,
-            resource_id: res_id,
-            scope_name: scope_name,
-            scope_version: scope_ver,
-            schema_url: schema_url,
-            tenant_id: tenant_id,
-          )
-        end
-      end
-
-      private def decode_summary_data_points_json(
-        dps_node : JSON::Any?,
-        service_name : String,
-        name : String,
-        unit : String,
-        desc : String,
-        meta_json : String,
-        res_attrs_json : String,
-        res_id : String,
-        scope_name : String,
-        scope_ver : String,
-        schema_url : String,
-        tenant_id : String,
-        out_points : Array(OtelMetricPoint),
-      ) : Nil
-        arr = dps_node.try(&.as_a?)
-        return unless arr
-
-        arr.each do |dp|
-          time_ns = parse_json_i64(dp["timeUnixNano"]?)
-          start_ns = parse_json_i64(dp["startTimeUnixNano"]?)
-          count = parse_json_u64(dp["count"]?)
-          sum_val = dp["sum"]?.try { |s| parse_json_f64(s) }
-          qvs = (dp["quantileValues"]?.try(&.as_a?) || [] of JSON::Any).map do |qv|
-            OtelSummaryQuantile.new(parse_json_f64(qv["quantile"]?), parse_json_f64(qv["value"]?))
-          end
-
-          out_points << OtelMetricPoint.new(
-            time_unix_nano: time_ns,
-            service_name: service_name,
-            name: name,
-            metric_type: "summary",
-            value: sum_val || count.to_f64,
-            unit: unit,
-            attributes_json: parse_attributes_json(dp["attributes"]?),
-            start_time_unix_nano: start_ns,
-            flags: parse_json_u32(dp["flags"]?),
-            description: desc,
-            metadata_json: meta_json,
-            count: count,
-            sum: sum_val,
-            quantile_values: qvs,
-            resource_attributes_json: res_attrs_json,
-            resource_id: res_id,
-            scope_name: scope_name,
-            scope_version: scope_ver,
-            schema_url: schema_url,
-            tenant_id: tenant_id,
-          )
         end
       end
     end

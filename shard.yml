@@ -15,8 +15,11 @@ dependencies:
   querious-engine:
     github: querious-cr/engine
     branch: main
-  querious-proto:
-    github: querious-cr/proto
+  protobuf:
+    github: Qard/protobuf.cr
+    branch: main
+  otlp:
+    github: Qard/otlp.cr
     branch: main
   querious-metrics:
     github: querious-cr/metrics

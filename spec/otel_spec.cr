@@ -1,9 +1,9 @@
 require "./spec_helper"
 
-private def read_strings(batches : Array(Querious::Columnar::RecordBatch), col_name : String) : Array(String?)
+private def read_strings(batches : Array(Arrow::RecordBatch), col_name : String) : Array(String?)
   result = [] of String?
   batches.each do |b|
-    arr = b[col_name].as(Querious::Columnar::Utf8ViewArray)
+    arr = b[col_name].as(Arrow::Utf8ViewArray)
     if sel = b.selection
       sel.length.times { |i| result << arr[sel[i].to_i32] }
     else
@@ -13,10 +13,10 @@ private def read_strings(batches : Array(Querious::Columnar::RecordBatch), col_n
   result
 end
 
-private def read_i64s(batches : Array(Querious::Columnar::RecordBatch), col_name : String) : Array(Int64?)
+private def read_i64s(batches : Array(Arrow::RecordBatch), col_name : String) : Array(Int64?)
   result = [] of Int64?
   batches.each do |b|
-    arr = b[col_name].as(Querious::Columnar::Int64Array)
+    arr = b[col_name].as(Arrow::Int64Array)
     if sel = b.selection
       sel.length.times { |i| result << arr[sel[i].to_i32] }
     else
@@ -26,10 +26,10 @@ private def read_i64s(batches : Array(Querious::Columnar::RecordBatch), col_name
   result
 end
 
-private def read_i32s(batches : Array(Querious::Columnar::RecordBatch), col_name : String) : Array(Int32?)
+private def read_i32s(batches : Array(Arrow::RecordBatch), col_name : String) : Array(Int32?)
   result = [] of Int32?
   batches.each do |b|
-    arr = b[col_name].as(Querious::Columnar::Int32Array)
+    arr = b[col_name].as(Arrow::Int32Array)
     if sel = b.selection
       sel.length.times { |i| result << arr[sel[i].to_i32] }
     else
@@ -39,10 +39,10 @@ private def read_i32s(batches : Array(Querious::Columnar::RecordBatch), col_name
   result
 end
 
-private def read_f64s(batches : Array(Querious::Columnar::RecordBatch), col_name : String) : Array(Float64?)
+private def read_f64s(batches : Array(Arrow::RecordBatch), col_name : String) : Array(Float64?)
   result = [] of Float64?
   batches.each do |b|
-    arr = b[col_name].as(Querious::Columnar::Float64Array)
+    arr = b[col_name].as(Arrow::Float64Array)
     if sel = b.selection
       sel.length.times { |i| result << arr[sel[i].to_i32] }
     else
@@ -696,15 +696,15 @@ describe "Querious OpenTelemetry (querious-otel)" do
         session = Querious::Session.new(env)
         registry = Querious::Metrics::QueryRegistry.new
 
-        schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("dept", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("val", Querious::Columnar::DataType.int64, nullable: false),
+        schema = Arrow::Schema.new([
+          Arrow::Field.new("dept", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("val", Arrow::DataType.int64, nullable: false),
         ])
 
-        input_batch = Querious::Columnar::RecordBatch.new(schema, [
-          Querious::Columnar::Utf8ViewArray.from_values(["eng", "eng", "sales"], pool: pool),
-          Querious::Columnar::Int64Array.from_values([10_i64, 20_i64, 5_i64], pool: pool),
-        ] of Querious::Columnar::ColumnArray)
+        input_batch = Arrow::RecordBatch.new(schema, [
+          Arrow::Utf8ViewArray.from_values(["eng", "eng", "sales"], pool: pool),
+          Arrow::Int64Array.from_values([10_i64, 20_i64, 5_i64], pool: pool),
+        ] of Arrow::ColumnArray)
 
         table = session.register_batches("items", schema, [input_batch])
         begin

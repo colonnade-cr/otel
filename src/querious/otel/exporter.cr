@@ -5,14 +5,14 @@ require "./otlp_proto"
 module Querious
   module Otel
     # Renders Querious runtime query telemetry (`Metrics::QueryRegistry`) and
-    # off-GC `Columnar::MemoryPool` statistics in Prometheus text exposition
+    # off-GC `Arrow::MemoryPool` statistics in Prometheus text exposition
     # format (0.0.4).
     module PrometheusExporter
       extend self
 
       def render(
         registry : Metrics::QueryRegistry,
-        pool : Columnar::MemoryPool? = nil,
+        pool : Arrow::MemoryPool? = nil,
       ) : String
         queries = registry.queries
         snapshots = registry.all_snapshots
@@ -145,7 +145,7 @@ module Querious
     end
 
     # Encodes Querious's own `Metrics::QueryRegistry` telemetry (and optional
-    # `Columnar::MemoryPool` stats) into an official OTLP
+    # `Arrow::MemoryPool` stats) into an official OTLP
     # `ExportMetricsServiceRequest` Protobuf payload.
     module OtlpMetricsExporter
       extend self
@@ -153,7 +153,7 @@ module Querious
       def export_protobuf(
         registry : Metrics::QueryRegistry,
         service_name : String = "querious",
-        pool : Columnar::MemoryPool? = nil,
+        pool : Arrow::MemoryPool? = nil,
       ) : Bytes
         points = build_points(registry, service_name, pool)
         OtlpProto.encode_metrics(points)
@@ -162,7 +162,7 @@ module Querious
       def build_points(
         registry : Metrics::QueryRegistry,
         service_name : String = "querious",
-        pool : Columnar::MemoryPool? = nil,
+        pool : Arrow::MemoryPool? = nil,
       ) : Array(OtelMetricPoint)
         now_ns = Time.utc.to_unix_ns.to_i64
         queries = registry.queries

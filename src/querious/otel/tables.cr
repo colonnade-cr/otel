@@ -6,56 +6,56 @@ require "./series_store"
 module Querious
   module Otel
     # Standard Querious columnar schema for OpenTelemetry logs (`otel_logs`).
-    LOGS_SCHEMA = Columnar::Schema.new([
-      Columnar::Field.new("time_unix_nano", Columnar::DataType.int64, nullable: false),
-      Columnar::Field.new("severity_number", Columnar::DataType.int32, nullable: false),
-      Columnar::Field.new("severity_text", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("service_name", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("body", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("trace_id", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("span_id", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("attributes_json", Columnar::DataType.utf8_view, nullable: false),
+    LOGS_SCHEMA = Arrow::Schema.new([
+      Arrow::Field.new("time_unix_nano", Arrow::DataType.int64, nullable: false),
+      Arrow::Field.new("severity_number", Arrow::DataType.int32, nullable: false),
+      Arrow::Field.new("severity_text", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("service_name", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("body", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("trace_id", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("span_id", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("attributes_json", Arrow::DataType.utf8_view, nullable: false),
     ])
 
     # Standard Querious columnar schema for OpenTelemetry metrics (`otel_metrics`).
-    METRICS_SCHEMA = Columnar::Schema.new([
-      Columnar::Field.new("time_unix_nano", Columnar::DataType.int64, nullable: false),
-      Columnar::Field.new("service_name", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("name", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("metric_type", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("value", Columnar::DataType.float64, nullable: false),
-      Columnar::Field.new("unit", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("attributes_json", Columnar::DataType.utf8_view, nullable: false),
+    METRICS_SCHEMA = Arrow::Schema.new([
+      Arrow::Field.new("time_unix_nano", Arrow::DataType.int64, nullable: false),
+      Arrow::Field.new("service_name", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("metric_type", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("value", Arrow::DataType.float64, nullable: false),
+      Arrow::Field.new("unit", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("attributes_json", Arrow::DataType.utf8_view, nullable: false),
     ])
 
     # Standard Querious columnar schema for OpenTelemetry traces (`otel_traces`).
-    TRACES_SCHEMA = Columnar::Schema.new([
-      Columnar::Field.new("start_time_unix_nano", Columnar::DataType.int64, nullable: false),
-      Columnar::Field.new("end_time_unix_nano", Columnar::DataType.int64, nullable: false),
-      Columnar::Field.new("duration_ns", Columnar::DataType.int64, nullable: false),
-      Columnar::Field.new("service_name", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("trace_id", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("span_id", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("parent_span_id", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("name", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("status_code", Columnar::DataType.int32, nullable: false),
-      Columnar::Field.new("attributes_json", Columnar::DataType.utf8_view, nullable: false),
+    TRACES_SCHEMA = Arrow::Schema.new([
+      Arrow::Field.new("start_time_unix_nano", Arrow::DataType.int64, nullable: false),
+      Arrow::Field.new("end_time_unix_nano", Arrow::DataType.int64, nullable: false),
+      Arrow::Field.new("duration_ns", Arrow::DataType.int64, nullable: false),
+      Arrow::Field.new("service_name", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("trace_id", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("span_id", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("parent_span_id", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("status_code", Arrow::DataType.int32, nullable: false),
+      Arrow::Field.new("attributes_json", Arrow::DataType.utf8_view, nullable: false),
     ])
 
     # Standard Querious columnar schema for OpenTelemetry / pprof profiles (`otel_profiles`).
-    PROFILES_SCHEMA = Columnar::Schema.new([
-      Columnar::Field.new("time_unix_nano", Columnar::DataType.int64, nullable: false),
-      Columnar::Field.new("duration_nano", Columnar::DataType.int64, nullable: false),
-      Columnar::Field.new("service_name", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("profile_id", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("sample_type", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("value", Columnar::DataType.int64, nullable: false),
-      Columnar::Field.new("values_json", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("stack_trace", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("trace_id", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("span_id", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("attributes_json", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("tenant_id", Columnar::DataType.utf8_view, nullable: false),
+    PROFILES_SCHEMA = Arrow::Schema.new([
+      Arrow::Field.new("time_unix_nano", Arrow::DataType.int64, nullable: false),
+      Arrow::Field.new("duration_nano", Arrow::DataType.int64, nullable: false),
+      Arrow::Field.new("service_name", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("profile_id", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("sample_type", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("value", Arrow::DataType.int64, nullable: false),
+      Arrow::Field.new("values_json", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("stack_trace", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("trace_id", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("span_id", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("attributes_json", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("tenant_id", Arrow::DataType.utf8_view, nullable: false),
     ])
 
     # Encodes canonical OpenTelemetry records into off-GC Querious `RecordBatch`es
@@ -65,19 +65,19 @@ module Querious
 
       def encode_logs(
         records : Array(OtelLogRecord),
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
-      ) : Columnar::RecordBatch
-        cols = Array(Columnar::ColumnArray).new(8)
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+      ) : Arrow::RecordBatch
+        cols = Array(Arrow::ColumnArray).new(8)
         begin
-          cols << Columnar::Int64Array.from_values(records.map(&.time_unix_nano), pool: pool)
-          cols << Columnar::Int32Array.from_values(records.map(&.severity_number), pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(records.map(&.severity_text), pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(records.map(&.service_name), pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(records.map(&.body), pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(records.map(&.trace_id), pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(records.map(&.span_id), pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(records.map(&.attributes_json), pool: pool)
-          Columnar::RecordBatch.new(LOGS_SCHEMA, cols)
+          cols << Arrow::Int64Array.from_values(records.map(&.time_unix_nano), pool: pool)
+          cols << Arrow::Int32Array.from_values(records.map(&.severity_number), pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(records.map(&.severity_text), pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(records.map(&.service_name), pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(records.map(&.body), pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(records.map(&.trace_id), pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(records.map(&.span_id), pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(records.map(&.attributes_json), pool: pool)
+          Arrow::RecordBatch.new(LOGS_SCHEMA, cols)
         rescue ex
           cols.each(&.release)
           raise ex
@@ -86,18 +86,18 @@ module Querious
 
       def encode_metrics(
         points : Array(OtelMetricPoint),
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
-      ) : Columnar::RecordBatch
-        cols = Array(Columnar::ColumnArray).new(7)
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+      ) : Arrow::RecordBatch
+        cols = Array(Arrow::ColumnArray).new(7)
         begin
-          cols << Columnar::Int64Array.from_values(points.map(&.time_unix_nano), pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(points.map(&.service_name), pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(points.map(&.name), pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(points.map(&.metric_type), pool: pool)
-          cols << Columnar::Float64Array.from_values(points.map(&.value), pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(points.map(&.unit), pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(points.map(&.attributes_json), pool: pool)
-          Columnar::RecordBatch.new(METRICS_SCHEMA, cols)
+          cols << Arrow::Int64Array.from_values(points.map(&.time_unix_nano), pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(points.map(&.service_name), pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(points.map(&.name), pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(points.map(&.metric_type), pool: pool)
+          cols << Arrow::Float64Array.from_values(points.map(&.value), pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(points.map(&.unit), pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(points.map(&.attributes_json), pool: pool)
+          Arrow::RecordBatch.new(METRICS_SCHEMA, cols)
         rescue ex
           cols.each(&.release)
           raise ex
@@ -106,61 +106,61 @@ module Querious
 
       def encode_traces(
         spans : Array(OtelSpan),
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
-      ) : Columnar::RecordBatch
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+      ) : Arrow::RecordBatch
         n = spans.size
-        start_buf : Columnar::AlignedBuffer? = nil
-        end_buf : Columnar::AlignedBuffer? = nil
-        dur_buf : Columnar::AlignedBuffer? = nil
-        status_buf : Columnar::AlignedBuffer? = nil
-        svc_views : Columnar::AlignedBuffer? = nil
-        svc_data : Columnar::BufferBuilder? = nil
-        tid_views : Columnar::AlignedBuffer? = nil
-        tid_data : Columnar::BufferBuilder? = nil
-        sid_views : Columnar::AlignedBuffer? = nil
-        sid_data : Columnar::BufferBuilder? = nil
-        psid_views : Columnar::AlignedBuffer? = nil
-        psid_data : Columnar::BufferBuilder? = nil
-        name_views : Columnar::AlignedBuffer? = nil
-        name_data : Columnar::BufferBuilder? = nil
-        attr_views : Columnar::AlignedBuffer? = nil
-        attr_data : Columnar::BufferBuilder? = nil
+        start_buf : Arrow::AlignedBuffer? = nil
+        end_buf : Arrow::AlignedBuffer? = nil
+        dur_buf : Arrow::AlignedBuffer? = nil
+        status_buf : Arrow::AlignedBuffer? = nil
+        svc_views : Arrow::AlignedBuffer? = nil
+        svc_data : Arrow::BufferBuilder? = nil
+        tid_views : Arrow::AlignedBuffer? = nil
+        tid_data : Arrow::BufferBuilder? = nil
+        sid_views : Arrow::AlignedBuffer? = nil
+        sid_data : Arrow::BufferBuilder? = nil
+        psid_views : Arrow::AlignedBuffer? = nil
+        psid_data : Arrow::BufferBuilder? = nil
+        name_views : Arrow::AlignedBuffer? = nil
+        name_data : Arrow::BufferBuilder? = nil
+        attr_views : Arrow::AlignedBuffer? = nil
+        attr_data : Arrow::BufferBuilder? = nil
 
         begin
-          start_buf = Columnar::AlignedBuffer.allocate(n.to_i64 * sizeof(Int64), pool: pool, zero: false)
-          end_buf = Columnar::AlignedBuffer.allocate(n.to_i64 * sizeof(Int64), pool: pool, zero: false)
-          dur_buf = Columnar::AlignedBuffer.allocate(n.to_i64 * sizeof(Int64), pool: pool, zero: false)
-          status_buf = Columnar::AlignedBuffer.allocate(n.to_i64 * sizeof(Int32), pool: pool, zero: false)
+          start_buf = Arrow::AlignedBuffer.allocate(n.to_i64 * sizeof(Int64), pool: pool, zero: false)
+          end_buf = Arrow::AlignedBuffer.allocate(n.to_i64 * sizeof(Int64), pool: pool, zero: false)
+          dur_buf = Arrow::AlignedBuffer.allocate(n.to_i64 * sizeof(Int64), pool: pool, zero: false)
+          status_buf = Arrow::AlignedBuffer.allocate(n.to_i64 * sizeof(Int32), pool: pool, zero: false)
 
-          view_bytes = n.to_i64 * sizeof(Columnar::StringView)
-          svc_views = Columnar::AlignedBuffer.allocate(view_bytes, pool: pool, zero: false)
-          tid_views = Columnar::AlignedBuffer.allocate(view_bytes, pool: pool, zero: false)
-          sid_views = Columnar::AlignedBuffer.allocate(view_bytes, pool: pool, zero: false)
-          psid_views = Columnar::AlignedBuffer.allocate(view_bytes, pool: pool, zero: false)
-          name_views = Columnar::AlignedBuffer.allocate(view_bytes, pool: pool, zero: false)
-          attr_views = Columnar::AlignedBuffer.allocate(view_bytes, pool: pool, zero: false)
+          view_bytes = n.to_i64 * sizeof(Arrow::StringView)
+          svc_views = Arrow::AlignedBuffer.allocate(view_bytes, pool: pool, zero: false)
+          tid_views = Arrow::AlignedBuffer.allocate(view_bytes, pool: pool, zero: false)
+          sid_views = Arrow::AlignedBuffer.allocate(view_bytes, pool: pool, zero: false)
+          psid_views = Arrow::AlignedBuffer.allocate(view_bytes, pool: pool, zero: false)
+          name_views = Arrow::AlignedBuffer.allocate(view_bytes, pool: pool, zero: false)
+          attr_views = Arrow::AlignedBuffer.allocate(view_bytes, pool: pool, zero: false)
 
           start_ptr = start_buf.as_ptr(Int64)
           end_ptr = end_buf.as_ptr(Int64)
           dur_ptr = dur_buf.as_ptr(Int64)
           status_ptr = status_buf.as_ptr(Int32)
 
-          svc_vptr = svc_views.as_ptr(Columnar::StringView)
-          tid_vptr = tid_views.as_ptr(Columnar::StringView)
-          sid_vptr = sid_views.as_ptr(Columnar::StringView)
-          psid_vptr = psid_views.as_ptr(Columnar::StringView)
-          name_vptr = name_views.as_ptr(Columnar::StringView)
-          attr_vptr = attr_views.as_ptr(Columnar::StringView)
+          svc_vptr = svc_views.as_ptr(Arrow::StringView)
+          tid_vptr = tid_views.as_ptr(Arrow::StringView)
+          sid_vptr = sid_views.as_ptr(Arrow::StringView)
+          psid_vptr = psid_views.as_ptr(Arrow::StringView)
+          name_vptr = name_views.as_ptr(Arrow::StringView)
+          attr_vptr = attr_views.as_ptr(Arrow::StringView)
 
           # Track last String object identity for consecutive duplicate dedup in Utf8View data buffers
           prev_svc : String? = nil
-          prev_svc_view = Columnar::StringView.new
+          prev_svc_view = Arrow::StringView.new
           prev_tid : String? = nil
-          prev_tid_view = Columnar::StringView.new
+          prev_tid_view = Arrow::StringView.new
           prev_name : String? = nil
-          prev_name_view = Columnar::StringView.new
+          prev_name_view = Arrow::StringView.new
           prev_attr : String? = nil
-          prev_attr_view = Columnar::StringView.new
+          prev_attr_view = Arrow::StringView.new
 
           spans_ptr = spans.to_unsafe
           n.times do |i|
@@ -176,13 +176,13 @@ module Querious
               svc_vptr[i] = prev_svc_view
             else
               slen = s.bytesize
-              v = if slen <= Columnar::StringView::INLINE_MAX_LEN
-                    Columnar::StringView.make_inline(s.to_unsafe, slen)
+              v = if slen <= Arrow::StringView::INLINE_MAX_LEN
+                    Arrow::StringView.make_inline(s.to_unsafe, slen)
                   else
-                    db = svc_data ||= Columnar::BufferBuilder.new(Math.max(256, n * 4), pool: pool)
+                    db = svc_data ||= Arrow::BufferBuilder.new(Math.max(256, n * 4), pool: pool)
                     off = db.byte_length.to_i32
                     db.append_bytes(s.to_unsafe, slen)
-                    Columnar::StringView.make_outline(s.to_unsafe, slen, 0, off)
+                    Arrow::StringView.make_outline(s.to_unsafe, slen, 0, off)
                   end
               svc_vptr[i] = v
               prev_svc = s
@@ -195,13 +195,13 @@ module Querious
               tid_vptr[i] = prev_tid_view
             else
               tlen = t.bytesize
-              v = if tlen <= Columnar::StringView::INLINE_MAX_LEN
-                    Columnar::StringView.make_inline(t.to_unsafe, tlen)
+              v = if tlen <= Arrow::StringView::INLINE_MAX_LEN
+                    Arrow::StringView.make_inline(t.to_unsafe, tlen)
                   else
-                    db = tid_data ||= Columnar::BufferBuilder.new(Math.max(256, n * 32), pool: pool)
+                    db = tid_data ||= Arrow::BufferBuilder.new(Math.max(256, n * 32), pool: pool)
                     off = db.byte_length.to_i32
                     db.append_bytes(t.to_unsafe, tlen)
-                    Columnar::StringView.make_outline(t.to_unsafe, tlen, 0, off)
+                    Arrow::StringView.make_outline(t.to_unsafe, tlen, 0, off)
                   end
               tid_vptr[i] = v
               prev_tid = t
@@ -211,25 +211,25 @@ module Querious
             # span_id
             sid = sp.span_id
             sidlen = sid.bytesize
-            if sidlen <= Columnar::StringView::INLINE_MAX_LEN
-              sid_vptr[i] = Columnar::StringView.make_inline(sid.to_unsafe, sidlen)
+            if sidlen <= Arrow::StringView::INLINE_MAX_LEN
+              sid_vptr[i] = Arrow::StringView.make_inline(sid.to_unsafe, sidlen)
             else
-              db = sid_data ||= Columnar::BufferBuilder.new(Math.max(256, n * 16), pool: pool)
+              db = sid_data ||= Arrow::BufferBuilder.new(Math.max(256, n * 16), pool: pool)
               off = db.byte_length.to_i32
               db.append_bytes(sid.to_unsafe, sidlen)
-              sid_vptr[i] = Columnar::StringView.make_outline(sid.to_unsafe, sidlen, 0, off)
+              sid_vptr[i] = Arrow::StringView.make_outline(sid.to_unsafe, sidlen, 0, off)
             end
 
             # parent_span_id
             psid = sp.parent_span_id
             psidlen = psid.bytesize
-            if psidlen <= Columnar::StringView::INLINE_MAX_LEN
-              psid_vptr[i] = Columnar::StringView.make_inline(psid.to_unsafe, psidlen)
+            if psidlen <= Arrow::StringView::INLINE_MAX_LEN
+              psid_vptr[i] = Arrow::StringView.make_inline(psid.to_unsafe, psidlen)
             else
-              db = psid_data ||= Columnar::BufferBuilder.new(Math.max(256, n * 16), pool: pool)
+              db = psid_data ||= Arrow::BufferBuilder.new(Math.max(256, n * 16), pool: pool)
               off = db.byte_length.to_i32
               db.append_bytes(psid.to_unsafe, psidlen)
-              psid_vptr[i] = Columnar::StringView.make_outline(psid.to_unsafe, psidlen, 0, off)
+              psid_vptr[i] = Arrow::StringView.make_outline(psid.to_unsafe, psidlen, 0, off)
             end
 
             # name
@@ -238,13 +238,13 @@ module Querious
               name_vptr[i] = prev_name_view
             else
               nmlen = nm.bytesize
-              v = if nmlen <= Columnar::StringView::INLINE_MAX_LEN
-                    Columnar::StringView.make_inline(nm.to_unsafe, nmlen)
+              v = if nmlen <= Arrow::StringView::INLINE_MAX_LEN
+                    Arrow::StringView.make_inline(nm.to_unsafe, nmlen)
                   else
-                    db = name_data ||= Columnar::BufferBuilder.new(Math.max(256, n * 24), pool: pool)
+                    db = name_data ||= Arrow::BufferBuilder.new(Math.max(256, n * 24), pool: pool)
                     off = db.byte_length.to_i32
                     db.append_bytes(nm.to_unsafe, nmlen)
-                    Columnar::StringView.make_outline(nm.to_unsafe, nmlen, 0, off)
+                    Arrow::StringView.make_outline(nm.to_unsafe, nmlen, 0, off)
                   end
               name_vptr[i] = v
               prev_name = nm
@@ -257,13 +257,13 @@ module Querious
               attr_vptr[i] = prev_attr_view
             else
               ajlen = aj.bytesize
-              v = if ajlen <= Columnar::StringView::INLINE_MAX_LEN
-                    Columnar::StringView.make_inline(aj.to_unsafe, ajlen)
+              v = if ajlen <= Arrow::StringView::INLINE_MAX_LEN
+                    Arrow::StringView.make_inline(aj.to_unsafe, ajlen)
                   else
-                    db = attr_data ||= Columnar::BufferBuilder.new(Math.max(256, n * 64), pool: pool)
+                    db = attr_data ||= Arrow::BufferBuilder.new(Math.max(256, n * 64), pool: pool)
                     off = db.byte_length.to_i32
                     db.append_bytes(aj.to_unsafe, ajlen)
-                    Columnar::StringView.make_outline(aj.to_unsafe, ajlen, 0, off)
+                    Arrow::StringView.make_outline(aj.to_unsafe, ajlen, 0, off)
                   end
               attr_vptr[i] = v
               prev_attr = aj
@@ -271,48 +271,48 @@ module Querious
             end
           end
 
-          cols = Array(Columnar::ColumnArray).new(10)
-          cols << Columnar::Int64Array.new(start_buf, n, nil)
+          cols = Array(Arrow::ColumnArray).new(10)
+          cols << Arrow::Int64Array.new(start_buf, n, nil)
           start_buf = nil
-          cols << Columnar::Int64Array.new(end_buf, n, nil)
+          cols << Arrow::Int64Array.new(end_buf, n, nil)
           end_buf = nil
-          cols << Columnar::Int64Array.new(dur_buf, n, nil)
+          cols << Arrow::Int64Array.new(dur_buf, n, nil)
           dur_buf = nil
 
-          svc_bufs = svc_data ? [svc_data.finish] : [] of Columnar::AlignedBuffer
+          svc_bufs = svc_data ? [svc_data.finish] : [] of Arrow::AlignedBuffer
           svc_data = nil
-          cols << Columnar::Utf8ViewArray.new(svc_views, svc_bufs, n, nil)
+          cols << Arrow::Utf8ViewArray.new(svc_views, svc_bufs, n, nil)
           svc_views = nil
 
-          tid_bufs = tid_data ? [tid_data.finish] : [] of Columnar::AlignedBuffer
+          tid_bufs = tid_data ? [tid_data.finish] : [] of Arrow::AlignedBuffer
           tid_data = nil
-          cols << Columnar::Utf8ViewArray.new(tid_views, tid_bufs, n, nil)
+          cols << Arrow::Utf8ViewArray.new(tid_views, tid_bufs, n, nil)
           tid_views = nil
 
-          sid_bufs = sid_data ? [sid_data.finish] : [] of Columnar::AlignedBuffer
+          sid_bufs = sid_data ? [sid_data.finish] : [] of Arrow::AlignedBuffer
           sid_data = nil
-          cols << Columnar::Utf8ViewArray.new(sid_views, sid_bufs, n, nil)
+          cols << Arrow::Utf8ViewArray.new(sid_views, sid_bufs, n, nil)
           sid_views = nil
 
-          psid_bufs = psid_data ? [psid_data.finish] : [] of Columnar::AlignedBuffer
+          psid_bufs = psid_data ? [psid_data.finish] : [] of Arrow::AlignedBuffer
           psid_data = nil
-          cols << Columnar::Utf8ViewArray.new(psid_views, psid_bufs, n, nil)
+          cols << Arrow::Utf8ViewArray.new(psid_views, psid_bufs, n, nil)
           psid_views = nil
 
-          name_bufs = name_data ? [name_data.finish] : [] of Columnar::AlignedBuffer
+          name_bufs = name_data ? [name_data.finish] : [] of Arrow::AlignedBuffer
           name_data = nil
-          cols << Columnar::Utf8ViewArray.new(name_views, name_bufs, n, nil)
+          cols << Arrow::Utf8ViewArray.new(name_views, name_bufs, n, nil)
           name_views = nil
 
-          cols << Columnar::Int32Array.new(status_buf, n, nil)
+          cols << Arrow::Int32Array.new(status_buf, n, nil)
           status_buf = nil
 
-          attr_bufs = attr_data ? [attr_data.finish] : [] of Columnar::AlignedBuffer
+          attr_bufs = attr_data ? [attr_data.finish] : [] of Arrow::AlignedBuffer
           attr_data = nil
-          cols << Columnar::Utf8ViewArray.new(attr_views, attr_bufs, n, nil)
+          cols << Arrow::Utf8ViewArray.new(attr_views, attr_bufs, n, nil)
           attr_views = nil
 
-          Columnar::RecordBatch.new(TRACES_SCHEMA, cols)
+          Arrow::RecordBatch.new(TRACES_SCHEMA, cols)
         rescue ex
           start_buf.try(&.release)
           end_buf.try(&.release)
@@ -336,23 +336,23 @@ module Querious
 
       def encode_profiles(
         samples : Array(OtelProfileSample),
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
-      ) : Columnar::RecordBatch
-        cols = Array(Columnar::ColumnArray).new(12)
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+      ) : Arrow::RecordBatch
+        cols = Array(Arrow::ColumnArray).new(12)
         begin
-          cols << Columnar::Int64Array.from_values(samples.map(&.time_unix_nano), pool: pool)
-          cols << Columnar::Int64Array.from_values(samples.map(&.duration_nano), pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(samples.map(&.service_name), pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(samples.map(&.profile_id), pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(samples.map(&.sample_type), pool: pool)
-          cols << Columnar::Int64Array.from_values(samples.map(&.value), pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(samples.map(&.values_json), pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(samples.map(&.stack_trace), pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(samples.map(&.trace_id), pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(samples.map(&.span_id), pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(samples.map(&.attributes_json), pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(samples.map(&.tenant_id), pool: pool)
-          Columnar::RecordBatch.new(PROFILES_SCHEMA, cols)
+          cols << Arrow::Int64Array.from_values(samples.map(&.time_unix_nano), pool: pool)
+          cols << Arrow::Int64Array.from_values(samples.map(&.duration_nano), pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(samples.map(&.service_name), pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(samples.map(&.profile_id), pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(samples.map(&.sample_type), pool: pool)
+          cols << Arrow::Int64Array.from_values(samples.map(&.value), pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(samples.map(&.values_json), pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(samples.map(&.stack_trace), pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(samples.map(&.trace_id), pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(samples.map(&.span_id), pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(samples.map(&.attributes_json), pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(samples.map(&.tenant_id), pool: pool)
+          Arrow::RecordBatch.new(PROFILES_SCHEMA, cols)
         rescue ex
           cols.each(&.release)
           raise ex
@@ -364,16 +364,16 @@ module Querious
     # while live ingestion is open and transitions to `Boundedness::Bounded` once
     # `OtelIngestHub#finish` seals the stream.
     class OtelChannelSourceExec < ExecutionPlan
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       getter channel : Channel(StreamMessage)
       getter projection : Array(Int32)?
       getter fetch : Int64?
 
-      @full_schema : Columnar::Schema
+      @full_schema : Arrow::Schema
       @hub : OtelIngestHub
 
       def initialize(
-        @full_schema : Columnar::Schema,
+        @full_schema : Arrow::Schema,
         @channel : Channel(StreamMessage),
         @hub : OtelIngestHub,
         @projection : Array(Int32)? = nil,
@@ -415,13 +415,13 @@ module Querious
     class OtelStreamTable
       include TableProvider
 
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       getter channel : Channel(StreamMessage)
 
       @hub : OtelIngestHub
 
       def initialize(
-        @schema : Columnar::Schema,
+        @schema : Arrow::Schema,
         @channel : Channel(StreamMessage),
         @hub : OtelIngestHub,
       )
@@ -444,7 +444,7 @@ module Querious
     # `otel_traces`, and `otel_profiles`, registers tables on any `Querious::Session`,
     # and guarantees deterministic off-GC `RecordBatch` release on shutdown.
     class OtelIngestHub
-      getter pool : Columnar::MemoryPool
+      getter pool : Arrow::MemoryPool
       getter channel_capacity : Int32
       getter logs_channel : Channel(StreamMessage)
       getter metrics_channel : Channel(StreamMessage)
@@ -460,7 +460,7 @@ module Querious
       @profiles_ingested = Atomic(Int64).new(0_i64)
 
       def initialize(
-        @pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        @pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         @channel_capacity : Int32 = 128,
         @series_store : SeriesStore? = nil,
       )
@@ -520,7 +520,7 @@ module Querious
         push_logs(batch)
       end
 
-      def push_logs(batch : Columnar::RecordBatch) : Int64
+      def push_logs(batch : Arrow::RecordBatch) : Int64
         rows = batch.row_count.to_i64
         if rows == 0_i64
           batch.release
@@ -543,7 +543,7 @@ module Querious
         push_metrics(batch)
       end
 
-      def push_metrics(batch : Columnar::RecordBatch) : Int64
+      def push_metrics(batch : Arrow::RecordBatch) : Int64
         rows = batch.row_count.to_i64
         if rows == 0_i64
           batch.release
@@ -563,7 +563,7 @@ module Querious
         push_traces(batch)
       end
 
-      def push_traces(batch : Columnar::RecordBatch) : Int64
+      def push_traces(batch : Arrow::RecordBatch) : Int64
         rows = batch.row_count.to_i64
         if rows == 0_i64
           batch.release
@@ -583,7 +583,7 @@ module Querious
         push_profiles(batch)
       end
 
-      def push_profiles(batch : Columnar::RecordBatch) : Int64
+      def push_profiles(batch : Arrow::RecordBatch) : Int64
         rows = batch.row_count.to_i64
         if rows == 0_i64
           batch.release
@@ -652,7 +652,7 @@ module Querious
         yield @profiles_channel
       end
 
-      private def send_batch(ch : Channel(StreamMessage), batch : Columnar::RecordBatch) : Bool
+      private def send_batch(ch : Channel(StreamMessage), batch : Arrow::RecordBatch) : Bool
         if @finished.get || @closed.get
           batch.release
           return false
@@ -669,7 +669,7 @@ module Querious
 
       private def drain_channel(ch : Channel(StreamMessage)) : Nil
         while (queued = ch.receive?)
-          queued.release if queued.is_a?(Columnar::RecordBatch)
+          queued.release if queued.is_a?(Arrow::RecordBatch)
         end
       end
     end

@@ -193,7 +193,7 @@ module Querious
           end
           ts.samples.each do |s|
             sw = WireWriter.new
-            sw.write_double_field(1, s.value, emit_zero: true)
+            sw.write_double_field(1, s.value, emit_default: true)
             sw.write_varint_field(2, s.timestamp_ms)
             tw.write_message_field(2, sw.to_slice)
           end
@@ -211,7 +211,7 @@ module Querious
               lw.write_string_field(2, ex.span_id)
               ew.write_message_field(1, lw.to_slice)
             end
-            ew.write_double_field(2, ex.value, emit_zero: true)
+            ew.write_double_field(2, ex.value, emit_default: true)
             ew.write_varint_field(3, ex.time_unix_nano // 1_000_000_i64)
             tw.write_message_field(3, ew.to_slice)
           end

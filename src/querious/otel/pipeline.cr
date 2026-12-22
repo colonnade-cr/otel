@@ -1,6 +1,7 @@
 require "digest/sha256"
 require "json"
 require "set"
+require "sync"
 require "querious-metrics"
 require "./otlp_proto"
 require "./profiles"
@@ -316,7 +317,7 @@ module Querious
 
       getter config : TailSamplerConfig
 
-      @mutex = Mutex.new
+      @mutex = Sync::Mutex.new
       @buffers = {} of TraceKey => TraceBuffer
       @tenant_queues = {} of String => Deque(TraceKey)
       @tenant_counts = {} of String => Int32

@@ -234,7 +234,7 @@ describe "OpenTelemetry 4-Signal Conformance (querious-otel)" do
         session.register_table("otel_series", store)
         batches = session.collect(session.sql("SELECT COUNT(*) AS cnt FROM otel_series WHERE tenant_id = 't1'"))
         begin
-          batches[0]["cnt"].as(Querious::Columnar::Int64Array)[0].should eq(2_i64)
+          batches[0]["cnt"].as(Arrow::Int64Array)[0].should eq(2_i64)
         ensure
           batches.each(&.release)
         end
@@ -413,8 +413,8 @@ describe "OpenTelemetry 4-Signal Conformance (querious-otel)" do
           batches = session.collect(session.sql("SELECT service_name, stack_trace, value FROM otel_profiles"))
           begin
             batches.sum(&.row_count).should eq(1)
-            String.new(batches[0]["stack_trace"].as(Querious::Columnar::Utf8ViewArray).raw_bytes(0)).should eq("main;handle_order;pg_query")
-            batches[0]["value"].as(Querious::Columnar::Int64Array)[0].should eq(42_000_000_i64)
+            String.new(batches[0]["stack_trace"].as(Arrow::Utf8ViewArray).raw_bytes(0)).should eq("main;handle_order;pg_query")
+            batches[0]["value"].as(Arrow::Int64Array)[0].should eq(42_000_000_i64)
           ensure
             batches.each(&.release)
           end

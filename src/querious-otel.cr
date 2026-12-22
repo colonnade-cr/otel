@@ -1,5 +1,6 @@
 require "querious-engine"
-require "querious-proto"
+require "protobuf"
+require "otlp"
 require "querious-metrics"
 require "querious-functions"
 require "querious-promql"

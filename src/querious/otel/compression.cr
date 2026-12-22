@@ -1,4 +1,5 @@
 require "compress/gzip"
+require "sync"
 require "querious-engine"
 
 module Querious
@@ -189,7 +190,7 @@ module Querious
       getter max_pooled : Int32
       getter max_retained_bytes : Int32
 
-      @mutex = Mutex.new
+      @mutex = Sync::Mutex.new
       @pool : Array(NativeByteBuffer)
 
       def initialize(
@@ -265,11 +266,11 @@ module Querious
       MAX_POOLED_CODECS              = 16
 
       @@buffer_pool = ScratchBufferPool.new
-      @@zstd_dstream_mutex = Mutex.new
+      @@zstd_dstream_mutex = Sync::Mutex.new
       @@zstd_dstreams = Array(Void*).new(MAX_POOLED_CODECS)
-      @@zlib_inflate_mutex = Mutex.new
+      @@zlib_inflate_mutex = Sync::Mutex.new
       @@zlib_inflates = Array(Pointer(LibZ::ZStream)).new(MAX_POOLED_CODECS)
-      @@zlib_deflate_mutex = Mutex.new
+      @@zlib_deflate_mutex = Sync::Mutex.new
       @@zlib_deflates = Array(Pointer(LibZ::ZStream)).new(MAX_POOLED_CODECS)
 
       # Exposes the shared off-GC scratch buffer pool for inspection and direct reuse.

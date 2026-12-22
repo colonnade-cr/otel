@@ -7,15 +7,15 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
         base_sec = 1_700_000_000_i64
         # Build 70 samples at 10s intervals for two tenants ("acme" and "beta")
         # Include a counter reset at sample index 35 for acme!
-        schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("time_unix_nano", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("service_name", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("name", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("metric_type", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("value", Querious::Columnar::DataType.float64, nullable: false),
-          Querious::Columnar::Field.new("unit", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("attributes_json", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("tenant_id", Querious::Columnar::DataType.utf8_view, nullable: false),
+        schema = Arrow::Schema.new([
+          Arrow::Field.new("time_unix_nano", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("service_name", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("metric_type", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("value", Arrow::DataType.float64, nullable: false),
+          Arrow::Field.new("unit", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("attributes_json", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("tenant_id", Arrow::DataType.utf8_view, nullable: false),
         ])
 
         ts_vals = [] of Int64
@@ -74,18 +74,18 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
           tenant_vals << "acme"
         end
 
-        batch = Querious::Columnar::RecordBatch.new(
+        batch = Arrow::RecordBatch.new(
           schema,
           [
-            Querious::Columnar::Int64Array.from_values(ts_vals, pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values(svc_vals, pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values(name_vals, pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values(type_vals, pool: pool),
-            Querious::Columnar::Float64Array.from_values(val_vals, pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values(unit_vals, pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values(attr_vals, pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values(tenant_vals, pool: pool),
-          ] of Querious::Columnar::ColumnArray
+            Arrow::Int64Array.from_values(ts_vals, pool: pool),
+            Arrow::Utf8ViewArray.from_values(svc_vals, pool: pool),
+            Arrow::Utf8ViewArray.from_values(name_vals, pool: pool),
+            Arrow::Utf8ViewArray.from_values(type_vals, pool: pool),
+            Arrow::Float64Array.from_values(val_vals, pool: pool),
+            Arrow::Utf8ViewArray.from_values(unit_vals, pool: pool),
+            Arrow::Utf8ViewArray.from_values(attr_vals, pool: pool),
+            Arrow::Utf8ViewArray.from_values(tenant_vals, pool: pool),
+          ] of Arrow::ColumnArray
         )
 
         session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
@@ -195,20 +195,20 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
         store.record(pt_beta)
 
         # Datapoints table has ONLY series_id + time_unix_nano + value + tenant_id (NO attributes_json column!)
-        dp_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("series_id", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("time_unix_nano", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("value", Querious::Columnar::DataType.float64, nullable: false),
-          Querious::Columnar::Field.new("tenant_id", Querious::Columnar::DataType.utf8_view, nullable: false),
+        dp_schema = Arrow::Schema.new([
+          Arrow::Field.new("series_id", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("time_unix_nano", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("value", Arrow::DataType.float64, nullable: false),
+          Arrow::Field.new("tenant_id", Arrow::DataType.utf8_view, nullable: false),
         ])
-        dp_batch = Querious::Columnar::RecordBatch.new(
+        dp_batch = Arrow::RecordBatch.new(
           dp_schema,
           [
-            Querious::Columnar::Int64Array.from_values([pt_acme_1.series_id.to_i64!, pt_acme_2.series_id.to_i64!, pt_beta.series_id.to_i64!], pool: pool),
-            Querious::Columnar::Int64Array.from_values([pt_acme_1.time_unix_nano, pt_acme_2.time_unix_nano, pt_beta.time_unix_nano], pool: pool),
-            Querious::Columnar::Float64Array.from_values([pt_acme_1.value, pt_acme_2.value, pt_beta.value], pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values(["acme", "acme", "beta"], pool: pool),
-          ] of Querious::Columnar::ColumnArray
+            Arrow::Int64Array.from_values([pt_acme_1.series_id.to_i64!, pt_acme_2.series_id.to_i64!, pt_beta.series_id.to_i64!], pool: pool),
+            Arrow::Int64Array.from_values([pt_acme_1.time_unix_nano, pt_acme_2.time_unix_nano, pt_beta.time_unix_nano], pool: pool),
+            Arrow::Float64Array.from_values([pt_acme_1.value, pt_acme_2.value, pt_beta.value], pool: pool),
+            Arrow::Utf8ViewArray.from_values(["acme", "acme", "beta"], pool: pool),
+          ] of Arrow::ColumnArray
         )
 
         session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
@@ -336,7 +336,7 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
           rows = batches.sum(&.row_count)
           rows.should eq(2)
           batches.each do |b|
-            t_col = b["tenant_id"].as(Querious::Columnar::Utf8ViewArray)
+            t_col = b["tenant_id"].as(Arrow::Utf8ViewArray)
             b.row_count.times { |r| String.new(t_col.raw_bytes(r)).should eq("acme") }
           end
         ensure

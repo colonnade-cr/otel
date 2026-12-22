@@ -1,5 +1,6 @@
 require "json"
 require "set"
+require "sync"
 require "querious-engine"
 require "querious-metrics"
 require "./otlp_proto"
@@ -188,24 +189,24 @@ module Querious
         end
       end
 
-      SCHEMA = Columnar::Schema.new([
-        Columnar::Field.new("series_id", Columnar::DataType.int64, nullable: false),
-        Columnar::Field.new("tenant_id", Columnar::DataType.utf8_view, nullable: false),
-        Columnar::Field.new("resource_id", Columnar::DataType.utf8_view, nullable: false),
-        Columnar::Field.new("service_name", Columnar::DataType.utf8_view, nullable: false),
-        Columnar::Field.new("metric_name", Columnar::DataType.utf8_view, nullable: false),
-        Columnar::Field.new("metric_type", Columnar::DataType.utf8_view, nullable: false),
-        Columnar::Field.new("unit", Columnar::DataType.utf8_view, nullable: false),
-        Columnar::Field.new("attributes_json", Columnar::DataType.utf8_view, nullable: false),
-        Columnar::Field.new("resource_attributes_json", Columnar::DataType.utf8_view, nullable: false),
-        Columnar::Field.new("first_seen_ns", Columnar::DataType.int64, nullable: false),
-        Columnar::Field.new("last_seen_ns", Columnar::DataType.int64, nullable: false),
+      SCHEMA = Arrow::Schema.new([
+        Arrow::Field.new("series_id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("tenant_id", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("resource_id", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("service_name", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("metric_name", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("metric_type", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("unit", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("attributes_json", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("resource_attributes_json", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("first_seen_ns", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("last_seen_ns", Arrow::DataType.int64, nullable: false),
       ])
 
       getter max_series_per_tenant : Int64
       getter quota_enforcer : Security::QuotaEnforcer?
 
-      @mutex = Mutex.new
+      @mutex = Sync::RWLock.new
       @tenants = {} of String => TenantBucket
       @by_id = {} of UInt64 => SeriesEntry
 
@@ -215,7 +216,7 @@ module Querious
       )
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         SCHEMA
       end
 
@@ -238,7 +239,7 @@ module Querious
           end
         end
 
-        @mutex.synchronize do
+        @mutex.write do
           bucket = @tenants[tid] ||= TenantBucket.new
           if existing = bucket.entries[sid]?
             updated = SeriesEntry.new(
@@ -298,7 +299,7 @@ module Querious
       # Returns the number of evicted series.
       def evict_stale(cutoff_ns : Int64, tenant_id : String? = nil) : Int64
         evicted = 0_i64
-        @mutex.synchronize do
+        @mutex.write do
           if tid = tenant_id
             if bucket = @tenants[tid]?
               evicted += evict_bucket_unlocked(bucket, cutoff_ns)
@@ -318,7 +319,7 @@ module Querious
 
       # O(1) lookup of a `SeriesEntry` by `series_id` (optionally scoped to `tenant_id`).
       def entry_for(series_id : UInt64, tenant_id : String? = nil) : SeriesEntry?
-        @mutex.synchronize do
+        @mutex.read do
           if tid = tenant_id
             @tenants[tid]?.try(&.entries[series_id]?)
           else
@@ -329,7 +330,7 @@ module Querious
 
       # O(1) lookup of pre-parsed labels for `series_id` with zero `JSON.parse`.
       def labels_for(series_id : UInt64, tenant_id : String? = nil) : Hash(String, String)?
-        @mutex.synchronize do
+        @mutex.read do
           entry = tenant_id ? @tenants[tenant_id]?.try(&.entries[series_id]?) : @by_id[series_id]?
           entry.try(&.cached_labels)
         end
@@ -337,7 +338,7 @@ module Querious
 
       # Returns series IDs matching `{key, value}` from the inverted postings index.
       def postings(key : String, value : String, tenant_id : String? = nil) : Set(UInt64)
-        @mutex.synchronize do
+        @mutex.read do
           if tid = tenant_id
             if set = @tenants[tid]?.try(&.inverted[{key, value}]?)
               set.dup
@@ -362,7 +363,7 @@ module Querious
         eq_matchers : Array({String, String}),
         tenant_id : String? = nil,
       ) : Array(SeriesEntry)
-        @mutex.synchronize do
+        @mutex.read do
           if tid = tenant_id
             bucket = @tenants[tid]?
             return [] of SeriesEntry unless bucket
@@ -384,7 +385,7 @@ module Querious
         matchers : Array(LabelMatcher),
         tenant_id : String? = nil,
       ) : Array(SeriesEntry)
-        @mutex.synchronize do
+        @mutex.read do
           if tid = tenant_id
             bucket = @tenants[tid]?
             return [] of SeriesEntry unless bucket
@@ -407,7 +408,7 @@ module Querious
         service_name : String,
         attributes_json : String,
       ) : Bool
-        @mutex.synchronize do
+        @mutex.read do
           bucket = @tenants[tenant_id]?
           return false unless bucket
           (bucket.tuple_counts[{metric_name, service_name, attributes_json}]? || 0_i64) > 0_i64
@@ -415,7 +416,7 @@ module Querious
       end
 
       def series_count(tenant_id : String? = nil) : Int64
-        @mutex.synchronize do
+        @mutex.read do
           if tid = tenant_id
             @tenants[tid]?.try(&.size.to_i64) || 0_i64
           else
@@ -425,13 +426,13 @@ module Querious
       end
 
       def series_for_tenant(tenant_id : String) : Array(SeriesEntry)
-        @mutex.synchronize do
+        @mutex.read do
           @tenants[tenant_id]?.try(&.entries.values) || [] of SeriesEntry
         end
       end
 
       def all_series : Array(SeriesEntry)
-        @mutex.synchronize do
+        @mutex.read do
           out = [] of SeriesEntry
           @tenants.each_value { |b| out.concat(b.entries.values) }
           out
@@ -441,7 +442,7 @@ module Querious
       # Returns sorted distinct label names directly from the pre-parsed label index
       # (zero `JSON.parse`).
       def label_names(tenant_id : String? = nil) : Array(String)
-        @mutex.synchronize do
+        @mutex.read do
           if tid = tenant_id
             bucket = @tenants[tid]?
             return [] of String unless bucket
@@ -459,7 +460,7 @@ module Querious
       # Returns sorted distinct values for `label_name` directly from the pre-parsed
       # label index (zero `JSON.parse`).
       def label_values(label_name : String, tenant_id : String? = nil) : Array(String)
-        @mutex.synchronize do
+        @mutex.read do
           if tid = tenant_id
             bucket = @tenants[tid]?
             return [] of String unless bucket
@@ -501,20 +502,20 @@ module Querious
           next nil if entries.empty?
           entries.sort_by! { |e| {e.tenant_id, e.metric_name, e.series_id} }
 
-          cols = Array(Columnar::ColumnArray).new(11)
+          cols = Array(Arrow::ColumnArray).new(11)
           begin
-            cols << Columnar::Int64Array.from_values(entries.map(&.series_id.to_i64!), pool: pool)
-            cols << Columnar::Utf8ViewArray.from_values(entries.map(&.tenant_id), pool: pool)
-            cols << Columnar::Utf8ViewArray.from_values(entries.map(&.resource_id), pool: pool)
-            cols << Columnar::Utf8ViewArray.from_values(entries.map(&.service_name), pool: pool)
-            cols << Columnar::Utf8ViewArray.from_values(entries.map(&.metric_name), pool: pool)
-            cols << Columnar::Utf8ViewArray.from_values(entries.map(&.metric_type), pool: pool)
-            cols << Columnar::Utf8ViewArray.from_values(entries.map(&.unit), pool: pool)
-            cols << Columnar::Utf8ViewArray.from_values(entries.map(&.attributes_json), pool: pool)
-            cols << Columnar::Utf8ViewArray.from_values(entries.map(&.resource_attributes_json), pool: pool)
-            cols << Columnar::Int64Array.from_values(entries.map(&.first_seen_ns), pool: pool)
-            cols << Columnar::Int64Array.from_values(entries.map(&.last_seen_ns), pool: pool)
-            Columnar::RecordBatch.new(SCHEMA, cols)
+            cols << Arrow::Int64Array.from_values(entries.map(&.series_id.to_i64!), pool: pool)
+            cols << Arrow::Utf8ViewArray.from_values(entries.map(&.tenant_id), pool: pool)
+            cols << Arrow::Utf8ViewArray.from_values(entries.map(&.resource_id), pool: pool)
+            cols << Arrow::Utf8ViewArray.from_values(entries.map(&.service_name), pool: pool)
+            cols << Arrow::Utf8ViewArray.from_values(entries.map(&.metric_name), pool: pool)
+            cols << Arrow::Utf8ViewArray.from_values(entries.map(&.metric_type), pool: pool)
+            cols << Arrow::Utf8ViewArray.from_values(entries.map(&.unit), pool: pool)
+            cols << Arrow::Utf8ViewArray.from_values(entries.map(&.attributes_json), pool: pool)
+            cols << Arrow::Utf8ViewArray.from_values(entries.map(&.resource_attributes_json), pool: pool)
+            cols << Arrow::Int64Array.from_values(entries.map(&.first_seen_ns), pool: pool)
+            cols << Arrow::Int64Array.from_values(entries.map(&.last_seen_ns), pool: pool)
+            Arrow::RecordBatch.new(SCHEMA, cols)
           rescue ex
             cols.each(&.release)
             raise ex
@@ -526,7 +527,7 @@ module Querious
         allowed_tenants : Set(String)?,
         allowed_metrics : Set(String)?,
       ) : Array(SeriesEntry)
-        @mutex.synchronize do
+        @mutex.read do
           if allowed_tenants && allowed_tenants.empty?
             return [] of SeriesEntry
           end
