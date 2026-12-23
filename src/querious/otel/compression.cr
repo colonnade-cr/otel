@@ -33,7 +33,6 @@ module Querious
       fun create_dstream = ZSTD_createDStream : Void*
       fun free_dstream = ZSTD_freeDStream(zds : Void*) : LibC::SizeT
       fun init_dstream = ZSTD_initDStream(zds : Void*) : LibC::SizeT
-      fun decompress_stream = ZSTD_decompressStream(zds : Void*, output : Void*, input : Void*) : LibC::SizeT
       fun get_frame_content_size = ZSTD_getFrameContentSize(src : Void*, src_size : LibC::SizeT) : UInt64
       fun compress = ZSTD_compress(dst : Void*, dst_capacity : LibC::SizeT, src : Void*, src_size : LibC::SizeT, level : LibC::Int) : LibC::SizeT
       fun compress_bound = ZSTD_compressBound(src_size : LibC::SizeT) : LibC::SizeT
@@ -740,7 +739,7 @@ module Querious
         dstream = checkout_zstd_dstream
         reusable = false
         begin
-          in_buf = LibZstd::InBuffer.new(
+          in_buf = ::LibZstd::InBuffer.new(
             src: bytes.to_unsafe.as(Void*),
             size: bytes.size.to_u64,
             pos: 0_u64,
@@ -758,12 +757,12 @@ module Querious
               end
             end
 
-            out_buf = LibZstd::OutBuffer.new(
+            out_buf = ::LibZstd::OutBuffer.new(
               dst: out_slice.to_unsafe.as(Void*),
               size: chunk_cap.to_u64,
               pos: 0_u64,
             )
-            ret = LibZstd.decompress_stream(dstream, pointerof(out_buf).as(Void*), pointerof(in_buf).as(Void*))
+            ret = ::LibZstd.decompress_stream(dstream, pointerof(out_buf), pointerof(in_buf))
             if LibZstd.is_error(ret) != 0
               raise Querious::Error.new("Invalid zstd payload: #{String.new(LibZstd.get_error_name(ret))}")
             end
@@ -792,12 +791,12 @@ module Querious
               end
             end
 
-            out_buf = LibZstd::OutBuffer.new(
+            out_buf = ::LibZstd::OutBuffer.new(
               dst: out_slice.to_unsafe.as(Void*),
               size: chunk_cap.to_u64,
               pos: 0_u64,
             )
-            ret = LibZstd.decompress_stream(dstream, pointerof(out_buf).as(Void*), pointerof(in_buf).as(Void*))
+            ret = ::LibZstd.decompress_stream(dstream, pointerof(out_buf), pointerof(in_buf))
             if LibZstd.is_error(ret) != 0
               raise Querious::Error.new("Invalid zstd payload: #{String.new(LibZstd.get_error_name(ret))}")
             end
