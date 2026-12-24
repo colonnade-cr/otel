@@ -7,8 +7,10 @@ module Querious
     # Raised when an HTTP request body or decompressed payload exceeds configured
     # safety limits (anti-zip-bomb protection -> HTTP 413 Payload Too Large).
     class PayloadTooLargeError < Querious::Error
+      # Configured maximum byte limit that was exceeded.
       getter limit_bytes : Int64
 
+      # Creates a new `PayloadTooLargeError` with diagnostic `message` and `limit_bytes`.
       def initialize(message : String, @limit_bytes : Int64)
         super(message)
       end
@@ -52,6 +54,7 @@ module Querious
     # Callers MUST NOT retain slices returned by `#to_slice` after returning the
     # buffer to `ScratchBufferPool` or calling `#free`.
     class NativeByteBuffer < IO
+      # Default initial off-GC allocation size in bytes (16 KiB).
       DEFAULT_INITIAL_CAPACITY = 16_384
 
       @ptr : Pointer(UInt8)
@@ -59,9 +62,12 @@ module Querious
       @len : Int32
       @freed : Bool = false
 
+      # Current number of valid bytes written to the buffer.
       getter size : Int32
+      # Allocated off-GC capacity of the buffer in bytes.
       getter capacity : Int32
 
+      # Allocates a new off-GC `NativeByteBuffer` with at least `initial_capacity` bytes (minimum 64).
       def initialize(initial_capacity : Int32 = DEFAULT_INITIAL_CAPACITY)
         cap = Math.max(initial_capacity, 64)
         raw = LibC.malloc(LibC::SizeT.new(cap))
@@ -73,10 +79,12 @@ module Querious
         @capacity = cap
       end
 
+      # Frees the underlying native allocation when garbage-collected.
       def finalize
         free
       end
 
+      # Releases the underlying `LibC.malloc` memory immediately. Safe to call multiple times.
       def free : Nil
         return if @freed
         @freed = true
@@ -90,17 +98,21 @@ module Querious
         @capacity = 0
       end
 
+      # Returns `true` if no bytes are currently stored in the buffer.
       @[AlwaysInline]
       def empty? : Bool
         @len == 0
       end
 
+      # Resets the write length to zero without releasing the allocated off-GC memory.
       @[AlwaysInline]
       def clear : Nil
         @len = 0
         @size = 0
       end
 
+      # Returns a zero-copy `Bytes` view of the currently written contents.
+      # Callers must not retain this slice past `#clear`, `#free`, or buffer checkin.
       @[AlwaysInline]
       def to_slice : Bytes
         @len == 0 ? Bytes.empty : Bytes.new(@ptr, @len)
@@ -114,6 +126,7 @@ module Querious
         result
       end
 
+      # Grows the underlying native buffer via `LibC.realloc` to hold at least `needed` bytes.
       def ensure_capacity(needed : Int32) : Nil
         return if needed <= @cap
         raise Querious::Error.new("NativeByteBuffer capacity overflow") if needed < 0
@@ -142,12 +155,14 @@ module Querious
         Bytes.new(@ptr + @len, @cap - @len)
       end
 
+      # Advances the buffer's written length by `n` bytes after writing into `#writable_slice`.
       @[AlwaysInline]
       def advance(n : Int32) : Nil
         @len += n
         @size = @len
       end
 
+      # Appends all bytes from `slice` to the buffer, growing capacity if required.
       def write(slice : Bytes) : Nil
         n = slice.size
         return if n == 0
@@ -159,6 +174,7 @@ module Querious
         @size = @len
       end
 
+      # Appends a single `byte` to the buffer.
       @[AlwaysInline]
       def write_byte(byte : UInt8) : Nil
         ensure_capacity(@len + 1) if @len >= @cap
@@ -167,11 +183,13 @@ module Querious
         @size = @len
       end
 
+      # Returns the current write position in bytes (equivalent to `#size.to_i64`).
       @[AlwaysInline]
       def pos : Int64
         @len.to_i64
       end
 
+      # Implements `IO#read`; always returns `0` because `NativeByteBuffer` is write-only.
       def read(slice : Bytes) : Int32
         0
       end
@@ -180,17 +198,33 @@ module Querious
     # Thread-safe and fiber-safe pool of off-GC `NativeByteBuffer` instances.
     # Oversized buffers (`> max_retained_bytes`) are freed immediately on checkin
     # rather than pinned in the pool.
+    #
+    # ```
+    # pool = Querious::Otel::ScratchBufferPool.new
+    # bytes = pool.with_buffer do |buf|
+    #   buf.write("hello".to_slice)
+    #   buf.to_gc_bytes
+    # end
+    # pool.clear
+    # ```
     class ScratchBufferPool
-      DEFAULT_MAX_POOLED         = 16
+      # Default maximum number of idle buffers retained in the pool.
+      DEFAULT_MAX_POOLED = 16
+      # Default maximum capacity (4 MiB) of a buffer retained on checkin; larger buffers are freed.
       DEFAULT_MAX_RETAINED_BYTES = 4 * 1024 * 1024 # 4 MiB
-      DEFAULT_INITIAL_CAPACITY   = 16_384
+      # Default initial allocation capacity (16 KiB) for newly created buffers.
+      DEFAULT_INITIAL_CAPACITY = 16_384
 
+      # Maximum number of buffers retained in the pool.
       getter max_pooled : Int32
+      # Maximum capacity in bytes for a buffer to be kept on `#checkin`.
       getter max_retained_bytes : Int32
 
       @mutex = Sync::Mutex.new
       @pool : Array(NativeByteBuffer)
 
+      # Creates a new `ScratchBufferPool` retaining up to `max_pooled` buffers
+      # whose capacity does not exceed `max_retained_bytes`.
       def initialize(
         @max_pooled : Int32 = DEFAULT_MAX_POOLED,
         @max_retained_bytes : Int32 = DEFAULT_MAX_RETAINED_BYTES,
@@ -198,6 +232,7 @@ module Querious
         @pool = Array(NativeByteBuffer).new(@max_pooled)
       end
 
+      # Checks out a cleared `NativeByteBuffer` with at least `min_capacity` bytes.
       def checkout(min_capacity : Int32 = DEFAULT_INITIAL_CAPACITY) : NativeByteBuffer
         # Avoid popping and growing a warm pooled buffer for one-off oversized requests
         if min_capacity > @max_retained_bytes
@@ -213,6 +248,7 @@ module Querious
         end
       end
 
+      # Returns `buf` to the pool (clearing it) or frees it if oversized or the pool is full.
       def checkin(buf : NativeByteBuffer) : Nil
         if buf.capacity > @max_retained_bytes
           buf.free
@@ -230,6 +266,8 @@ module Querious
         buf.free if discard
       end
 
+      # Checks out a `NativeByteBuffer`, yields it to the block, and guarantees
+      # `#checkin` in `ensure`.
       def with_buffer(min_capacity : Int32 = DEFAULT_INITIAL_CAPACITY, & : NativeByteBuffer -> T) : T forall T
         buf = checkout(min_capacity)
         begin
@@ -239,10 +277,12 @@ module Querious
         end
       end
 
+      # Returns the number of idle buffers currently held in the pool.
       def pooled_count : Int32
         @mutex.synchronize { @pool.size }
       end
 
+      # Drains and frees every idle buffer currently retained in the pool.
       def clear : Nil
         drained = @mutex.synchronize do
           list = @pool.dup
@@ -255,13 +295,23 @@ module Querious
 
     # Bounded-memory compression & decompression codecs for OTLP (`gzip`, `zstd`)
     # and Prometheus Remote-Write (raw block `snappy`).
+    #
+    # ```
+    # raw = "hello telemetry".to_slice
+    # gz = Querious::Otel::Compression.compress_gzip(raw)
+    # restored = Querious::Otel::Compression.decompress(gz, "gzip")
+    # ```
     module Compression
       extend self
 
+      # Default anti-zip-bomb decompressed payload cap (64 MiB).
       DEFAULT_MAX_DECOMPRESSED_BYTES = 64_i64 * 1024_i64 * 1024_i64
-      ZSTD_CONTENTSIZE_UNKNOWN       = UInt64::MAX
-      ZSTD_CONTENTSIZE_ERROR         = UInt64::MAX - 1_u64
-      MAX_POOLED_CODECS              = 16
+      # :nodoc:
+      ZSTD_CONTENTSIZE_UNKNOWN = UInt64::MAX
+      # :nodoc:
+      ZSTD_CONTENTSIZE_ERROR = UInt64::MAX - 1_u64
+      # Maximum number of pooled native zlib/zstd codec contexts kept per codec type.
+      MAX_POOLED_CODECS = 16
 
       @@buffer_pool = ScratchBufferPool.new
       @@zstd_dstream_mutex = Sync::Mutex.new

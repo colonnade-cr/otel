@@ -11,20 +11,32 @@ module Querious
     # Pre-parses and caches its Prometheus-compatible label map once on creation
     # to eliminate repeated `JSON.parse` overhead across queries and metadata APIs.
     struct SeriesEntry
+      # Deterministic 64-bit series identity hash computed by `SeriesIdentity.compute_series_id`.
       getter series_id : UInt64
+      # Owning tenant identifier.
       getter tenant_id : String
+      # Stable 16-hex-character resource identity computed by `SeriesIdentity.compute_resource_id`.
       getter resource_id : String
+      # Logical service name extracted from `service.name`.
       getter service_name : String
+      # Metric instrument name (exposed as `"__name__"` in Prometheus labels).
       getter metric_name : String
+      # Canonical metric type (`"gauge"`, `"sum"`, `"histogram"`, `"exponential_histogram"`, `"summary"`).
       getter metric_type : String
+      # Measurement unit string (e.g. `"s"`, `"By"`).
       getter unit : String
+      # JSON-encoded datapoint attributes.
       getter attributes_json : String
+      # JSON-encoded resource attributes.
       getter resource_attributes_json : String
+      # Earliest observation timestamp recorded for this series (nanoseconds since Unix epoch).
       getter first_seen_ns : Int64
+      # Most recent observation timestamp recorded for this series (nanoseconds since Unix epoch).
       getter last_seen_ns : Int64
 
       @cached_labels : Hash(String, String)
 
+      # Creates a new `SeriesEntry`, pre-parsing its Prometheus label map unless `parsed_labels` is supplied.
       def initialize(
         @series_id : UInt64,
         @tenant_id : String,
@@ -59,6 +71,8 @@ module Querious
         @cached_labels
       end
 
+      # Merges `metric_name`, `service_name`, `resource_attributes_json`, and
+      # `attributes_json` into a flat Prometheus-compatible label map.
       def self.parse_labels(
         metric_name : String,
         service_name : String,
@@ -170,11 +184,17 @@ module Querious
 
       # Single label matcher evaluated against `SeriesStore`'s inverted postings index.
       struct LabelMatcher
+        # Label name to match against (e.g. `"__name__"`, `"service_name"`, `"env"`).
         getter name : String
+        # Comparison operator (`Eq`, `Neq`, `Regex`, or `NotRegex`).
         getter op : LabelMatchOp
+        # Literal value or regex pattern string compared against the label value.
         getter value : String
+        # Pre-compiled anchored `Regex` when `op` is `Regex` or `NotRegex`.
         getter regex : ::Regex?
 
+        # Creates a new `LabelMatcher`, compiling an anchored `Regex` automatically
+        # for regex operators when `regex` is not supplied.
         def initialize(@name : String, @op : LabelMatchOp, @value : String, regex : ::Regex? = nil)
           @regex = if regex
                      regex
@@ -185,6 +205,7 @@ module Querious
                    end
         end
 
+        # Evaluates this matcher against the given `labels` map.
         def matches?(labels : Hash(String, String)) : Bool
           actual = labels[@name]? || ""
           case @op
@@ -197,6 +218,7 @@ module Querious
         end
       end
 
+      # Columnar Arrow schema exposed by `SeriesStore` when registered as `otel_series`.
       SCHEMA = Arrow::Schema.new([
         Arrow::Field.new("series_id", Arrow::DataType.int64, nullable: false),
         Arrow::Field.new("tenant_id", Arrow::DataType.utf8_view, nullable: false),
@@ -211,23 +233,28 @@ module Querious
         Arrow::Field.new("last_seen_ns", Arrow::DataType.int64, nullable: false),
       ])
 
+      # Maximum number of active series permitted per tenant (`<= 0` disables the limit).
       getter max_series_per_tenant : Int64
+      # Optional external `Security::QuotaEnforcer` checked before inserting a new series.
       getter quota_enforcer : Security::QuotaEnforcer?
 
       @mutex = Sync::RWLock.new
       @tenants = {} of String => TenantBucket
       @by_id = {} of UInt64 => SeriesEntry
 
+      # Creates a new `SeriesStore` enforcing `max_series_per_tenant` and optional `quota_enforcer`.
       def initialize(
         @max_series_per_tenant : Int64 = 100_000_i64,
         @quota_enforcer : Security::QuotaEnforcer? = nil,
       )
       end
 
+      # Returns `SCHEMA` for the `otel_series` virtual SQL table.
       def schema : Arrow::Schema
         SCHEMA
       end
 
+      # Always returns `Boundedness::Bounded` because `otel_series` snapshots active metadata.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
@@ -423,6 +450,7 @@ module Querious
         end
       end
 
+      # Returns the count of active series for `tenant_id`, or across all tenants when `nil`.
       def series_count(tenant_id : String? = nil) : Int64
         @mutex.read do
           if tid = tenant_id
@@ -433,12 +461,14 @@ module Querious
         end
       end
 
+      # Returns a snapshot array of all active `SeriesEntry` records belonging to `tenant_id`.
       def series_for_tenant(tenant_id : String) : Array(SeriesEntry)
         @mutex.read do
           @tenants[tenant_id]?.try(&.entries.values) || [] of SeriesEntry
         end
       end
 
+      # Returns a snapshot array of all active `SeriesEntry` records across every tenant.
       def all_series : Array(SeriesEntry)
         @mutex.read do
           out = [] of SeriesEntry
@@ -497,6 +527,8 @@ module Querious
         end
       end
 
+      # Builds a virtual table scan `ExecutionPlan` over active series, pushing down
+      # `tenant_id` and `metric_name` filters directly to the inverted index.
       def scan(
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
@@ -531,6 +563,7 @@ module Querious
         end
       end
 
+      # :nodoc:
       protected def snapshot_filtered(
         allowed_tenants : Set(String)?,
         allowed_metrics : Set(String)?,

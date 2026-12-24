@@ -37,20 +37,34 @@ module Querious
     # hub.close
     # ```
     class OtlpHttpReceiver
-      DEFAULT_MAX_BODY_BYTES         = 16_i64 * 1024_i64 * 1024_i64
+      # Default maximum accepted HTTP request body size (16 MiB).
+      DEFAULT_MAX_BODY_BYTES = 16_i64 * 1024_i64 * 1024_i64
+      # Default maximum decompressed payload size for anti-zip-bomb protection (64 MiB).
       DEFAULT_MAX_DECOMPRESSED_BYTES = 64_i64 * 1024_i64 * 1024_i64
 
+      # Destination `OtelIngestHub` receiving decoded telemetry batches when no `pipeline` is configured.
       getter hub : OtelIngestHub
+      # Host interface address the HTTP/HTTPS listener binds to.
       getter host : String
+      # Optional `Metrics::QueryRegistry` exposed via `GET /metrics`.
       getter registry : Metrics::QueryRegistry?
+      # Optional `Arrow::MemoryPool` whose statistics are included in `GET /metrics`.
       getter pool : Arrow::MemoryPool?
+      # Optional authentication and RBAC authorization provider for ingest endpoints.
       getter auth_provider : Security::AuthProvider?
+      # Optional per-tenant ingest byte and event quota enforcer.
       getter quota_enforcer : Security::QuotaEnforcer?
+      # Optional per-tenant usage meter recording ingested bytes and events.
       getter usage_meter : Security::UsageMeter?
+      # Optional pre-storage `Pipeline` (PII redaction, tail sampling, series tracking).
       getter pipeline : Pipeline?
+      # Maximum allowed raw HTTP request body size in bytes (`<= 0` disables the limit).
       getter max_body_bytes : Int64
+      # Maximum allowed decompressed payload size in bytes (`<= 0` disables the limit).
       getter max_decompressed_bytes : Int64
+      # Configured `Access-Control-Allow-Origin` header value, or `nil` to disable CORS headers.
       getter cors_allowed_origin : String?
+      # Optional TLS server context enabling HTTPS when non-`nil`.
       getter ssl_context : OpenSSL::SSL::Context::Server?
 
       @configured_port : Int32
@@ -60,6 +74,8 @@ module Querious
       @stopped = Atomic(Bool).new(false)
       @requests_received = Atomic(Int64).new(0_i64)
 
+      # Creates a new OTLP/HTTP and Prometheus Remote-Write receiver forwarding
+      # ingested telemetry to `hub` (or through `pipeline` when provided).
       def initialize(
         @hub : OtelIngestHub,
         @host : String = "127.0.0.1",
@@ -78,18 +94,22 @@ module Querious
         @configured_port = port
       end
 
+      # Returns the actual bound TCP port once started, or the configured port prior to `#start`.
       def port : Int32
         @bound_port > 0 ? @bound_port : @configured_port
       end
 
+      # Returns `"https"` if an `ssl_context` is configured, otherwise `"http"`.
       def scheme : String
         @ssl_context ? "https" : "http"
       end
 
+      # Returns `true` while the listener is actively accepting requests.
       def running? : Bool
         @running.get && !@stopped.get
       end
 
+      # Returns the cumulative number of OTLP ingest requests received.
       def requests_received : Int64
         @requests_received.get
       end

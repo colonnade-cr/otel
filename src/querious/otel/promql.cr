@@ -19,18 +19,25 @@ module Querious
     class SeriesStore
       include ::Querious::PromQL::SeriesIndex
 
+      # Returns sorted distinct label names indexed for `tenant_id` (or across all
+      # tenants when `nil`) for PromQL metadata queries.
       def promql_label_names(tenant_id : String? = nil) : Array(String)
         label_names(tenant_id)
       end
 
+      # Returns sorted distinct values for `label_name` (optionally scoped to `tenant_id`)
+      # for PromQL label-values queries.
       def promql_label_values(label_name : String, tenant_id : String? = nil) : Array(String)
         label_values(label_name, tenant_id)
       end
 
+      # Returns label maps for every active series (optionally scoped to `tenant_id`).
       def promql_all_series_labels(tenant_id : String? = nil) : Array(Hash(String, String))
         (tenant_id ? series_for_tenant(tenant_id) : all_series).map(&.labels)
       end
 
+      # Evaluates PromQL `matchers` against the inverted postings index and returns
+      # matching `{series_id, labels}` pairs.
       def promql_match_series(
         matchers : Array(::Querious::PromQL::Matcher),
         tenant_id : String? = nil,
@@ -49,14 +56,18 @@ module Querious
         match_label_matchers(store_matchers, tenant_id).map { |e| {e.series_id, e.labels} }
       end
 
+      # Returns the number of active series (optionally scoped to `tenant_id`).
       def promql_series_count(tenant_id : String? = nil) : Int64
         series_count(tenant_id)
       end
 
+      # Returns the pre-parsed label map for `series_id`, or `nil` if unknown.
       def promql_labels_for(series_id : UInt64, tenant_id : String? = nil) : Hash(String, String)?
         labels_for(series_id, tenant_id)
       end
 
+      # Returns `true` if a series with the given `(tenant_id, metric_name, service_name,
+      # attributes_json)` tuple exists in the store.
       def promql_has_series_tuple?(
         tenant_id : String,
         metric_name : String,
@@ -70,24 +81,43 @@ module Querious
     # Official Prometheus Remote-Write (`prometheus.WriteRequest`) protobuf
     # decoder & encoder with Snappy block decompression, mapping Prometheus
     # `TimeSeries` and `MetricMetadata` directly into canonical `OtelMetricPoint`s.
+    #
+    # ```
+    # ts = Querious::Otel::RemoteWriteCodec::PromTimeSeries.new(
+    #   labels: {"__name__" => "http_requests_total", "service" => "api"},
+    #   samples: [Querious::Otel::RemoteWriteCodec::PromSample.new(42.0, 1_700_000_000_000_i64)],
+    # )
+    # wire = Querious::Otel::RemoteWriteCodec.encode([ts])
+    # points = Querious::Otel::RemoteWriteCodec.decode(wire, tenant_id: "acme")
+    # ```
     module RemoteWriteCodec
       extend self
 
+      # Metric family metadata descriptor re-exported from `Querious::PromQL::MetricMeta`.
       alias MetricMeta = ::Querious::PromQL::MetricMeta
 
+      # Single numeric sample (`value`, `timestamp_ms`) within a Prometheus Remote-Write `TimeSeries`.
       struct PromSample
+        # Floating-point sample value.
         getter value : Float64
+        # Sample timestamp in milliseconds since the Unix epoch.
         getter timestamp_ms : Int64
 
+        # Creates a new `PromSample` with the given `value` and millisecond `timestamp_ms`.
         def initialize(@value : Float64, @timestamp_ms : Int64)
         end
       end
 
+      # Prometheus Remote-Write `TimeSeries` containing metric labels, samples, and optional exemplars.
       struct PromTimeSeries
+        # Label key-value pairs identifying the series (including `"__name__"`).
         getter labels : Hash(String, String)
+        # Ordered numeric samples belonging to this series.
         getter samples : Array(PromSample)
+        # Optional trace-linked exemplars associated with this series.
         getter exemplars : Array(OtelExemplar)
 
+        # Creates a new `PromTimeSeries` with `labels`, `samples`, and optional `exemplars`.
         def initialize(
           @labels : Hash(String, String),
           @samples : Array(PromSample),

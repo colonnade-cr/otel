@@ -6,10 +6,14 @@ module Querious
   module Otel
     # Sample value type descriptor (`type_name` and `unit`) inside an OTLP or pprof profile.
     struct ProfileValueType
+      # Value type name (e.g. `"cpu"`, `"alloc_space"`, `"samples"`).
       getter type_name : String
+      # Measurement unit (e.g. `"nanoseconds"`, `"bytes"`, `"count"`).
       getter unit : String
+      # OTLP `AggregationTemporality` enum integer value.
       getter aggregation_temporality : Int32
 
+      # Creates a new `ProfileValueType` descriptor.
       def initialize(
         @type_name : String = "",
         @unit : String = "",
@@ -17,10 +21,12 @@ module Querious
       )
       end
 
+      # Formats the value type as `"type_name/unit"` (or `"type_name"` when `unit` is empty).
       def label : String
         @unit.empty? ? @type_name : "#{@type_name}/#{@unit}"
       end
 
+      # Serializes this descriptor to JSON via `json`.
       def to_json(json : JSON::Builder) : Nil
         json.object do
           json.field "type", @type_name
@@ -32,11 +38,16 @@ module Querious
 
     # Symbolized function entry referenced by `ProfileLine`.
     struct ProfileFunction
+      # Demangled human-readable function name.
       getter name : String
+      # Mangled or system symbol name.
       getter system_name : String
+      # Source file path containing the function definition.
       getter filename : String
+      # Starting source line number of the function.
       getter start_line : Int64
 
+      # Creates a new `ProfileFunction` entry.
       def initialize(
         @name : String = "",
         @system_name : String = "",
@@ -48,12 +59,18 @@ module Querious
 
     # Binary memory mapping descriptor referenced by `ProfileLocation`.
     struct ProfileMapping
+      # Inclusive start virtual memory address of the mapped binary segment.
       getter memory_start : UInt64
+      # Exclusive end virtual memory address of the mapped binary segment.
       getter memory_limit : UInt64
+      # Byte offset within the backing object file.
       getter file_offset : UInt64
+      # Path or name of the mapped executable or shared library.
       getter filename : String
+      # Indices into `ProfilesDictionary#attribute_table` for mapping attributes.
       getter attribute_indices : Array(Int32)
 
+      # Creates a new `ProfileMapping` descriptor.
       def initialize(
         @memory_start : UInt64 = 0_u64,
         @memory_limit : UInt64 = 0_u64,
@@ -66,21 +83,30 @@ module Querious
 
     # Source line and column inside a `ProfileLocation`.
     struct ProfileLine
+      # Index into `ProfilesDictionary#function_table`.
       getter function_index : Int32
+      # 1-based source line number (`0` if unknown).
       getter line : Int64
+      # 1-based source column number (`0` if unknown).
       getter column : Int64
 
+      # Creates a new `ProfileLine` referencing `function_index` at `line`/`column`.
       def initialize(@function_index : Int32 = 0, @line : Int64 = 0_i64, @column : Int64 = 0_i64)
       end
     end
 
     # Instruction address and symbolized source lines inside a stack trace.
     struct ProfileLocation
+      # Index into `ProfilesDictionary#mapping_table`.
       getter mapping_index : Int32
+      # Virtual instruction address captured during sampling.
       getter address : UInt64
+      # Symbolized inlined/non-inlined source lines at this location.
       getter lines : Array(ProfileLine)
+      # Indices into `ProfilesDictionary#attribute_table` for location attributes.
       getter attribute_indices : Array(Int32)
 
+      # Creates a new `ProfileLocation`.
       def initialize(
         @mapping_index : Int32 = 0,
         @address : UInt64 = 0_u64,
@@ -92,23 +118,34 @@ module Querious
 
     # Trace/span correlation link attached to a profile sample.
     struct ProfileLink
+      # Hex-encoded OpenTelemetry trace identifier.
       getter trace_id : String
+      # Hex-encoded OpenTelemetry span identifier.
       getter span_id : String
 
+      # Creates a new `ProfileLink` associating a sample with `trace_id` and `span_id`.
       def initialize(@trace_id : String = "", @span_id : String = "")
       end
     end
 
     # Shared dictionary for `opentelemetry.proto.profiles.v1development.ProfilesData`.
     class ProfilesDictionary
+      # Deduplicated binary memory mappings.
       getter mapping_table : Array(ProfileMapping)
+      # Deduplicated stack frame instruction locations.
       getter location_table : Array(ProfileLocation)
+      # Deduplicated symbolized functions.
       getter function_table : Array(ProfileFunction)
+      # Deduplicated trace/span correlation links.
       getter link_table : Array(ProfileLink)
+      # Deduplicated interned string table (index `0` is always `""`).
       getter string_table : Array(String)
+      # Deduplicated `{key, value}` attribute entries.
       getter attribute_table : Array({String, JSON::Any})
+      # Deduplicated stacks represented as arrays of `location_table` indices.
       getter stack_table : Array(Array(Int32))
 
+      # Creates a new `ProfilesDictionary` from its constituent lookup tables.
       def initialize(
         @mapping_table = [] of ProfileMapping,
         @location_table = [] of ProfileLocation,
@@ -120,10 +157,12 @@ module Querious
       )
       end
 
+      # Safely returns the string at `idx` in `string_table`, or `""` if out of bounds.
       def string_at(idx : Int32) : String
         (idx >= 0 && idx < @string_table.size) ? @string_table[idx] : ""
       end
 
+      # Resolves `indices` into a `Hash(String, JSON::Any)` from `attribute_table`.
       def resolve_attributes(indices : Array(Int32)) : Hash(String, JSON::Any)
         attrs = {} of String => JSON::Any
         indices.each do |idx|
@@ -138,27 +177,48 @@ module Querious
 
     # Canonical flattened OpenTelemetry / pprof profile sample for SQL querying in `otel_profiles`.
     struct OtelProfileSample
+      # Sample observation timestamp in nanoseconds since the Unix epoch.
       getter time_unix_nano : Int64
+      # Profile capture window duration in nanoseconds.
       getter duration_nano : Int64
+      # Logical service name extracted from `service.name` resource attribute.
       getter service_name : String
+      # Hex-encoded unique profile identifier.
       getter profile_id : String
+      # Primary sample value type label (e.g. `"cpu/nanoseconds"`).
       getter sample_type : String
+      # JSON array of all `ProfileValueType` descriptors for this profile.
       getter sample_types_json : String
+      # Primary numeric sample value (`values.first? || 0`).
       getter value : Int64
+      # All numeric sample values aligned with `sample_types_json`.
       getter values : Array(Int64)
+      # JSON-encoded representation of `values`.
       getter values_json : String
+      # Per-observation timestamps in nanoseconds since the Unix epoch.
       getter timestamps_unix_nano : Array(Int64)
+      # JSON-encoded representation of `timestamps_unix_nano`.
       getter timestamps_json : String
+      # Sampling period type label (e.g. `"cpu/nanoseconds"`).
       getter period_type : String
+      # Sampling period interval in units of `period_type`.
       getter period : Int64
+      # Folded flamegraph stack trace (`"root;caller;leaf"`).
       getter stack_trace : String
+      # JSON array of symbolized frame objects (`function`, `filename`, `line`, `address`).
       getter frames_json : String
+      # Correlated hex-encoded trace ID, if linked.
       getter trace_id : String
+      # Correlated hex-encoded span ID, if linked.
       getter span_id : String
+      # JSON object of sample and profile attributes.
       getter attributes_json : String
+      # JSON object of resource attributes.
       getter resource_attributes_json : String
+      # Multi-tenant isolation identifier (defaults to `"default"`).
       getter tenant_id : String
 
+      # Creates a new flattened `OtelProfileSample`.
       def initialize(
         @time_unix_nano : Int64 = 0_i64,
         @duration_nano : Int64 = 0_i64,
@@ -207,6 +267,8 @@ module Querious
       # OTLP Profiles v1development (Protobuf) — delegated to `::OTLP::Protobuf`
       # ------------------------------------------------------------------
 
+      # Decodes an OTLP v1development `ExportProfilesServiceRequest` / `ProfilesData`
+      # Protobuf payload into flattened `OtelProfileSample`s.
       def decode_otlp_profiles(bytes : Bytes, tenant_id : String = "default") : Array(OtelProfileSample)
         return [] of OtelProfileSample if bytes.empty?
         flatten_otlp_profiles(::OTLP::Protobuf.decode_profiles(bytes), tenant_id)
@@ -223,6 +285,7 @@ module Querious
       # OTLP Profiles v1development (JSON) — delegated to `::OTLP::JSON`
       # ------------------------------------------------------------------
 
+      # Decodes an OTLP/JSON v1development profiles payload into flattened `OtelProfileSample`s.
       def decode_otlp_profiles_json(payload : String | Bytes, tenant_id : String = "default") : Array(OtelProfileSample)
         str = payload.is_a?(String) ? payload : String.new(payload)
         return [] of OtelProfileSample if str.blank?
@@ -233,6 +296,8 @@ module Querious
       # Google pprof (`perftools.profiles.Profile`, raw or gzip)
       # ------------------------------------------------------------------
 
+      # Decodes a Google `pprof` (`perftools.profiles.Profile`) Protobuf payload
+      # (automatically handling gzip-compressed payloads) into `OtelProfileSample`s.
       def decode_pprof(
         bytes : Bytes,
         service_name : String = "",

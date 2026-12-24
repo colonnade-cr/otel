@@ -60,9 +60,19 @@ module Querious
 
     # Encodes canonical OpenTelemetry records into off-GC Querious `RecordBatch`es
     # with exception-safe column cleanup so no off-GC buffers can leak.
+    #
+    # ```
+    # pool = Arrow::MemoryPool.new
+    # batch = Querious::Otel::OtelBatchEncoder.encode_logs(
+    #   [Querious::Otel::OtelLogRecord.new(service_name: "api", body: "started")],
+    #   pool: pool,
+    # )
+    # batch.release
+    # ```
     module OtelBatchEncoder
       extend self
 
+      # Encodes `records` into an `Arrow::RecordBatch` conforming to `LOGS_SCHEMA`.
       def encode_logs(
         records : Array(OtelLogRecord),
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -84,6 +94,7 @@ module Querious
         end
       end
 
+      # Encodes `points` into an `Arrow::RecordBatch` conforming to `METRICS_SCHEMA`.
       def encode_metrics(
         points : Array(OtelMetricPoint),
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -104,6 +115,8 @@ module Querious
         end
       end
 
+      # Encodes `spans` into an `Arrow::RecordBatch` conforming to `TRACES_SCHEMA`
+      # using direct off-GC `Utf8View` builders with consecutive-duplicate deduplication.
       def encode_traces(
         spans : Array(OtelSpan),
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -334,6 +347,7 @@ module Querious
         end
       end
 
+      # Encodes `samples` into an `Arrow::RecordBatch` conforming to `PROFILES_SCHEMA`.
       def encode_profiles(
         samples : Array(OtelProfileSample),
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -364,14 +378,19 @@ module Querious
     # while live ingestion is open and transitions to `Boundedness::Bounded` once
     # `OtelIngestHub#finish` seals the stream.
     class OtelChannelSourceExec < ExecutionPlan
+      # Output schema of this scan (projected when `projection` is specified).
       getter schema : Arrow::Schema
+      # Underlying bounded `Channel(StreamMessage)` supplying `RecordBatch`es.
       getter channel : Channel(StreamMessage)
+      # Optional column projection indices applied to the full table schema.
       getter projection : Array(Int32)?
+      # Optional row limit pushed down from a `LIMIT` clause.
       getter fetch : Int64?
 
       @full_schema : Arrow::Schema
       @hub : OtelIngestHub
 
+      # Creates a physical channel source plan reading from `channel` under `hub`.
       def initialize(
         @full_schema : Arrow::Schema,
         @channel : Channel(StreamMessage),
@@ -386,18 +405,24 @@ module Querious
                   end
       end
 
+      # Returns `Boundedness::Bounded` when `fetch` is set or the hub is finished,
+      # otherwise `Boundedness::Unbounded`.
       def boundedness : Boundedness
         (@fetch || @hub.finished?) ? Boundedness::Bounded : Boundedness::Unbounded
       end
 
+      # Returns an empty array because a channel source is a leaf execution plan.
       def children : Array(ExecutionPlan)
         [] of ExecutionPlan
       end
 
+      # Executes this plan for `partition` and returns a `RecordBatchStream` reading
+      # from the underlying ingest channel.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         Physical::ChannelSourceExec.new(@full_schema, @channel, @projection, @fetch).execute(partition, context)
       end
 
+      # Writes a human-readable physical plan description to `io` for `EXPLAIN`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         parts = ["OtelChannelSourceExec: mode=#{boundedness}"]
         if proj = @projection
@@ -415,11 +440,14 @@ module Querious
     class OtelStreamTable
       include TableProvider
 
+      # Columnar Arrow schema exposed by this streaming table.
       getter schema : Arrow::Schema
+      # Underlying bounded stream channel receiving `RecordBatch`es and watermarks.
       getter channel : Channel(StreamMessage)
 
       @hub : OtelIngestHub
 
+      # Creates a new `OtelStreamTable` backed by `channel` and owned by `hub`.
       def initialize(
         @schema : Arrow::Schema,
         @channel : Channel(StreamMessage),
@@ -427,10 +455,12 @@ module Querious
       )
       end
 
+      # Returns `Boundedness::Bounded` once `hub` has finished, otherwise `Boundedness::Unbounded`.
       def boundedness : Boundedness
         @hub.finished? ? Boundedness::Bounded : Boundedness::Unbounded
       end
 
+      # Builds an `OtelChannelSourceExec` physical scan plan for this table.
       def scan(
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
@@ -455,12 +485,19 @@ module Querious
     # hub.close
     # ```
     class OtelIngestHub
+      # Off-GC `Arrow::MemoryPool` used to allocate encoded `RecordBatch`es.
       getter pool : Arrow::MemoryPool
+      # Maximum number of buffered `StreamMessage` items per signal channel.
       getter channel_capacity : Int32
+      # Bounded streaming channel backing `otel_logs`.
       getter logs_channel : Channel(StreamMessage)
+      # Bounded streaming channel backing `otel_metrics`.
       getter metrics_channel : Channel(StreamMessage)
+      # Bounded streaming channel backing `otel_traces`.
       getter traces_channel : Channel(StreamMessage)
+      # Bounded streaming channel backing `otel_profiles`.
       getter profiles_channel : Channel(StreamMessage)
+      # Optional `SeriesStore` automatically updated on `#push_metrics` and registered as `otel_series`.
       getter series_store : SeriesStore?
 
       @finished = Atomic(Bool).new(false)
@@ -470,6 +507,8 @@ module Querious
       @traces_ingested = Atomic(Int64).new(0_i64)
       @profiles_ingested = Atomic(Int64).new(0_i64)
 
+      # Creates a new `OtelIngestHub` with bounded signal channels of size `channel_capacity`.
+      # Raises `ArgumentError` if `channel_capacity < 1`.
       def initialize(
         @pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         @channel_capacity : Int32 = 128,
@@ -482,26 +521,32 @@ module Querious
         @profiles_channel = Channel(StreamMessage).new(@channel_capacity)
       end
 
+      # Returns `true` once `#finish` or `#close` has been called.
       def finished? : Bool
         @finished.get
       end
 
+      # Returns `true` once `#close` (or `#release`) has drained and closed all channels.
       def closed? : Bool
         @closed.get
       end
 
+      # Returns the cumulative number of log rows pushed into the hub.
       def logs_ingested : Int64
         @logs_ingested.get
       end
 
+      # Returns the cumulative number of metric datapoint rows pushed into the hub.
       def metrics_ingested : Int64
         @metrics_ingested.get
       end
 
+      # Returns the cumulative number of trace span rows pushed into the hub.
       def traces_ingested : Int64
         @traces_ingested.get
       end
 
+      # Returns the cumulative number of profile sample rows pushed into the hub.
       def profiles_ingested : Int64
         @profiles_ingested.get
       end
@@ -525,12 +570,15 @@ module Querious
         end
       end
 
+      # Encodes and pushes `records` to the logs stream, returning the number of rows accepted.
       def push_logs(records : Array(OtelLogRecord)) : Int64
         return 0_i64 if records.empty? || @finished.get || @closed.get
         batch = OtelBatchEncoder.encode_logs(records, @pool)
         push_logs(batch)
       end
 
+      # Pushes a pre-encoded `RecordBatch` to the logs stream, taking ownership of `batch`
+      # (releasing it if the hub is already finished or closed). Returns rows accepted.
       def push_logs(batch : Arrow::RecordBatch) : Int64
         rows = batch.row_count.to_i64
         if rows == 0_i64
@@ -545,6 +593,8 @@ module Querious
         end
       end
 
+      # Records series metadata (when `series_store` is attached), encodes `points`, and
+      # pushes them to the metrics stream. Returns the number of rows accepted.
       def push_metrics(points : Array(OtelMetricPoint)) : Int64
         return 0_i64 if points.empty? || @finished.get || @closed.get
         if store = @series_store
@@ -554,6 +604,8 @@ module Querious
         push_metrics(batch)
       end
 
+      # Pushes a pre-encoded `RecordBatch` to the metrics stream, taking ownership of `batch`.
+      # Returns the number of rows accepted.
       def push_metrics(batch : Arrow::RecordBatch) : Int64
         rows = batch.row_count.to_i64
         if rows == 0_i64
@@ -568,12 +620,15 @@ module Querious
         end
       end
 
+      # Encodes and pushes `spans` to the traces stream, returning the number of rows accepted.
       def push_traces(spans : Array(OtelSpan)) : Int64
         return 0_i64 if spans.empty? || @finished.get || @closed.get
         batch = OtelBatchEncoder.encode_traces(spans, @pool)
         push_traces(batch)
       end
 
+      # Pushes a pre-encoded `RecordBatch` to the traces stream, taking ownership of `batch`.
+      # Returns the number of rows accepted.
       def push_traces(batch : Arrow::RecordBatch) : Int64
         rows = batch.row_count.to_i64
         if rows == 0_i64
@@ -588,12 +643,15 @@ module Querious
         end
       end
 
+      # Encodes and pushes `samples` to the profiles stream, returning the number of rows accepted.
       def push_profiles(samples : Array(OtelProfileSample)) : Int64
         return 0_i64 if samples.empty? || @finished.get || @closed.get
         batch = OtelBatchEncoder.encode_profiles(samples, @pool)
         push_profiles(batch)
       end
 
+      # Pushes a pre-encoded `RecordBatch` to the profiles stream, taking ownership of `batch`.
+      # Returns the number of rows accepted.
       def push_profiles(batch : Arrow::RecordBatch) : Int64
         rows = batch.row_count.to_i64
         if rows == 0_i64
@@ -608,10 +666,13 @@ module Querious
         end
       end
 
+      # Broadcasts a streaming `Watermark` at `timestamp_ns` (nanoseconds since Unix epoch)
+      # to all signal channels.
       def push_watermark(timestamp_ns : Int64) : Nil
         push_watermark(Watermark.new(timestamp_ns))
       end
 
+      # Broadcasts `watermark` to all active signal channels.
       def push_watermark(watermark : Watermark) : Nil
         return if @finished.get || @closed.get
         each_channel do |ch|
@@ -622,6 +683,9 @@ module Querious
         end
       end
 
+      # Marks ingestion complete so streaming tables transition to `Boundedness::Bounded`
+      # and emits `EndOfStream` before closing channels. Pass `drain: true` to immediately
+      # close and release any unconsumed queued batches.
       def finish(drain : Bool = false) : Nil
         already_finished = @finished.swap(true)
         if drain
@@ -642,6 +706,8 @@ module Querious
         end
       end
 
+      # Closes all signal channels and drains/releases any unconsumed off-GC `RecordBatch`es.
+      # Safe to call multiple times.
       def close : Nil
         @finished.set(true)
         return if @closed.swap(true)
@@ -652,6 +718,7 @@ module Querious
         end
       end
 
+      # Alias for `#close`, releasing all queued off-GC `RecordBatch`es.
       def release : Nil
         close
       end

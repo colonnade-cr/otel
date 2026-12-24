@@ -11,12 +11,15 @@ module Querious
   module Otel
     # Configuration for the pre-storage PII Redaction / Scrubbing Processor.
     struct PiiRedactionConfig
+      # Default sensitive attribute keys (matched case-insensitively or by dot-suffix)
+      # whose values are replaced with `replacement`.
       DEFAULT_REDACTED_KEYS = [
         "password", "passwd", "secret", "token", "access_token", "refresh_token",
         "api_key", "apikey", "authorization", "cookie", "set-cookie",
         "credit_card", "card_number", "cvv", "ssn", "social_security",
       ]
 
+      # Default regular expressions scrubbing emails, US SSNs, credit card numbers, and Bearer tokens.
       DEFAULT_PATTERNS = [
         # Email addresses
         /\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b/,
@@ -28,10 +31,14 @@ module Querious
         /\bBearer\s+[A-Za-z0-9\-._~+\/]+=*/i,
       ]
 
+      # Lowercased set of sensitive attribute key names to redact unconditionally.
       getter redacted_keys : Set(String)
+      # Regular expressions scrubbed from string values, log bodies, and status messages.
       getter patterns : Array(Regex)
+      # Replacement placeholder inserted for redacted keys and pattern matches.
       getter replacement : String
 
+      # Creates a new `PiiRedactionConfig` with custom `redacted_keys`, `patterns`, and `replacement`.
       def initialize(
         redacted_keys : Enumerable(String) = DEFAULT_REDACTED_KEYS,
         @patterns : Array(Regex) = DEFAULT_PATTERNS,
@@ -44,12 +51,21 @@ module Querious
 
     # Scrubs sensitive keys and regex-matched PII from span/log/metric/profile
     # attributes, resource attributes, and log bodies prior to storage.
+    #
+    # ```
+    # redactor = Querious::Otel::PiiRedactor.new
+    # clean = redactor.redact_string("contact alice@example.com")
+    # # => "contact [REDACTED]"
+    # ```
     class PiiRedactor
+      # Active redaction rules and replacement configuration.
       getter config : PiiRedactionConfig
 
+      # Creates a new `PiiRedactor` with the given `config`.
       def initialize(@config : PiiRedactionConfig = PiiRedactionConfig.new)
       end
 
+      # Replaces all matches of `config.patterns` within `text` with `config.replacement`.
       def redact_string(text : String) : String
         return text if text.empty? || @config.patterns.empty?
         out = text
@@ -59,6 +75,7 @@ module Querious
         out
       end
 
+      # Recursively scrubs sensitive keys and regex matches from a JSON attributes string.
       def redact_attributes_json(raw : String) : String
         return raw if raw.empty? || raw == "{}"
         parsed = JSON.parse(raw)
@@ -68,6 +85,8 @@ module Querious
         redact_string(raw)
       end
 
+      # Returns a copy of `span` with attributes, resource/scope attributes,
+      # status message, and event names/attributes redacted.
       def redact_span(span : OtelSpan) : OtelSpan
         redacted_events = span.events.map do |ev|
           OtelSpanEvent.new(
@@ -107,6 +126,7 @@ module Querious
         )
       end
 
+      # Returns a copy of `log` with body, `body_json`, attributes, and resource attributes redacted.
       def redact_log(log : OtelLogRecord) : OtelLogRecord
         new_body = redact_string(log.body)
         new_body_json = log.body_type == "string" ? new_body.to_json : redact_attributes_json(log.body_json)
@@ -133,6 +153,7 @@ module Querious
         )
       end
 
+      # Returns a copy of `pt` with attributes, metadata, and resource attributes redacted.
       def redact_metric(pt : OtelMetricPoint) : OtelMetricPoint
         OtelMetricPoint.new(
           time_unix_nano: pt.time_unix_nano,
@@ -171,6 +192,7 @@ module Querious
         )
       end
 
+      # Returns a copy of `sample` with attributes and resource attributes redacted.
       def redact_profile(sample : OtelProfileSample) : OtelProfileSample
         OtelProfileSample.new(
           time_unix_nano: sample.time_unix_nano,
@@ -253,13 +275,21 @@ module Querious
 
     # Configuration for `TailSampler` trace-level sampling policies.
     struct TailSamplerConfig
+      # Whether traces containing at least one error span (`status_code == 2`) are always retained.
       getter? keep_errors : Bool
+      # Minimum trace duration in nanoseconds above which traces are always retained (`0` disables).
       getter latency_threshold_ns : Int64
+      # Deterministic probabilistic sampling rate in `0.0..1.0` applied to healthy fast traces.
       getter sample_rate : Float64
+      # How long spans for a trace are buffered before making a sampling decision.
       getter decision_wait : Time::Span
+      # Global maximum number of concurrently buffered traces across all tenants.
       getter max_traces : Int32
+      # Per-tenant maximum number of concurrently buffered traces for noisy-neighbor isolation.
       getter max_traces_per_tenant : Int32
 
+      # Creates a new `TailSamplerConfig`.
+      # Raises `ArgumentError` if `sample_rate` is outside `0.0..1.0` or capacity limits are `< 1`.
       def initialize(
         @keep_errors : Bool = true,
         @latency_threshold_ns : Int64 = 0_i64,
@@ -284,7 +314,16 @@ module Querious
     # - Per-tenant `max_traces_per_tenant` isolation caps (a bursty tenant can never
     #   evict another tenant's buffered traces)
     # - O(1) FIFO `Deque` expiry queue ordered by insertion/expiry timestamp
+    #
+    # ```
+    # sampler = Querious::Otel::TailSampler.new(
+    #   Querious::Otel::TailSamplerConfig.new(keep_errors: true, sample_rate: 0.1)
+    # )
+    # sampler.add_spans([Querious::Otel::OtelSpan.new(trace_id: "abcd", status_code: 2)])
+    # kept = sampler.flush_all
+    # ```
     class TailSampler
+      # Composite key `{tenant_id, trace_id}` isolating buffered traces per tenant.
       alias TraceKey = {String, String}
 
       private class TraceBuffer
@@ -315,6 +354,7 @@ module Querious
         end
       end
 
+      # Active tail-sampling policy configuration.
       getter config : TailSamplerConfig
 
       @mutex = Sync::Mutex.new
@@ -325,17 +365,22 @@ module Querious
       @kept_traces = Atomic(Int64).new(0_i64)
       @dropped_traces = Atomic(Int64).new(0_i64)
 
+      # Creates a new `TailSampler` configured with `config`.
       def initialize(@config : TailSamplerConfig = TailSamplerConfig.new)
       end
 
+      # Returns the cumulative number of traces retained after sampling decisions.
       def kept_traces : Int64
         @kept_traces.get
       end
 
+      # Returns the cumulative number of traces dropped after sampling decisions.
       def dropped_traces : Int64
         @dropped_traces.get
       end
 
+      # Returns the number of traces currently awaiting a decision (for `tenant_id`,
+      # or globally when `nil`).
       def buffered_trace_count(tenant_id : String? = nil) : Int32
         @mutex.synchronize do
           if tid = tenant_id
@@ -507,13 +552,19 @@ module Querious
 
     # Result of passing a signal batch through `Pipeline`.
     struct PipelineResult
+      # Number of records accepted by the pipeline and downstream hub.
       getter accepted : Int64
+      # Number of records rejected (e.g. due to series cardinality caps or closed hub).
       getter rejected : Int64
+      # Diagnostic error message describing why records were rejected, if any.
       getter error_message : String
 
+      # Creates a new `PipelineResult` with accepted/rejected counts and optional `error_message`.
       def initialize(@accepted : Int64 = 0_i64, @rejected : Int64 = 0_i64, @error_message : String = "")
       end
 
+      # Returns an OTLP `ExportPartialSuccess` when any items were rejected or an
+      # error message is present, or `nil` for full success.
       def partial_success : ExportPartialSuccess?
         return nil if @rejected <= 0_i64 && @error_message.empty?
         ExportPartialSuccess.new(@rejected, @error_message)
@@ -536,11 +587,16 @@ module Querious
     # hub.close
     # ```
     class Pipeline
+      # Downstream `OtelIngestHub` receiving processed batches.
       getter hub : OtelIngestHub
+      # Optional `PiiRedactor` applied before sampling/storage.
       getter redactor : PiiRedactor?
+      # Optional `TailSampler` buffering and deciding traces before hub ingestion.
       getter tail_sampler : TailSampler?
+      # Optional `SeriesStore` enforcing per-tenant active series cardinality caps.
       getter series_store : SeriesStore?
 
+      # Creates a new `Pipeline` feeding `hub` with optional redaction, tail sampling, and series tracking.
       def initialize(
         @hub : OtelIngestHub,
         @redactor : PiiRedactor? = nil,
@@ -549,6 +605,7 @@ module Querious
       )
       end
 
+      # Runs PII redaction (if configured) on `records` and pushes them to `hub`.
       def process_logs(records : Array(OtelLogRecord)) : PipelineResult
         return PipelineResult.new if records.empty?
         processed = if r = @redactor
@@ -560,6 +617,8 @@ module Querious
         PipelineResult.new(accepted: accepted, rejected: processed.size.to_i64 - accepted)
       end
 
+      # Runs PII redaction and series cardinality checks (if configured) on `points`
+      # and pushes accepted points to `hub`.
       def process_metrics(points : Array(OtelMetricPoint)) : PipelineResult
         return PipelineResult.new if points.empty?
         processed = if r = @redactor
@@ -589,6 +648,8 @@ module Querious
         PipelineResult.new(accepted: pushed, rejected: rejected, error_message: err_msg)
       end
 
+      # Runs PII redaction and tail-based sampling (if configured) on `spans`,
+      # forwarding decided spans to `hub`.
       def process_traces(spans : Array(OtelSpan), now : Time = Time.utc) : PipelineResult
         return PipelineResult.new if spans.empty?
         processed = if r = @redactor
@@ -607,6 +668,8 @@ module Querious
         end
       end
 
+      # Flushes expired (or all, when `all: true`) buffered traces from `tail_sampler`
+      # into `hub`, returning the number of spans pushed.
       def flush_traces(now : Time = Time.utc, all : Bool = false) : Int64
         sampler = @tail_sampler
         return 0_i64 unless sampler
@@ -614,6 +677,7 @@ module Querious
         decided.empty? ? 0_i64 : @hub.push_traces(decided)
       end
 
+      # Runs PII redaction (if configured) on `samples` and pushes them to `hub`.
       def process_profiles(samples : Array(OtelProfileSample)) : PipelineResult
         return PipelineResult.new if samples.empty?
         processed = if r = @redactor

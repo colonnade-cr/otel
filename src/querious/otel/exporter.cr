@@ -7,9 +7,18 @@ module Querious
     # Renders Querious runtime query telemetry (`Metrics::QueryRegistry`) and
     # off-GC `Arrow::MemoryPool` statistics in Prometheus text exposition
     # format (0.0.4).
+    #
+    # ```
+    # registry = Querious::Metrics::QueryRegistry.new
+    # pool = Arrow::MemoryPool.new
+    # body = Querious::Otel::PrometheusExporter.render(registry, pool: pool)
+    # puts body
+    # ```
     module PrometheusExporter
       extend self
 
+      # Renders query execution metrics, per-operator snapshots, and optional
+      # `Arrow::MemoryPool` off-GC memory statistics in Prometheus 0.0.4 text format.
       def render(
         registry : Metrics::QueryRegistry,
         pool : Arrow::MemoryPool? = nil,
@@ -147,9 +156,19 @@ module Querious
     # Encodes Querious's own `Metrics::QueryRegistry` telemetry (and optional
     # `Arrow::MemoryPool` stats) into an official OTLP
     # `ExportMetricsServiceRequest` Protobuf payload.
+    #
+    # ```
+    # registry = Querious::Metrics::QueryRegistry.new
+    # payload = Querious::Otel::OtlpMetricsExporter.export_protobuf(
+    #   registry,
+    #   service_name: "querious-node",
+    # )
+    # ```
     module OtlpMetricsExporter
       extend self
 
+      # Exports runtime telemetry from `registry` (and optional `pool`) as a
+      # serialized OTLP `ExportMetricsServiceRequest` Protobuf payload.
       def export_protobuf(
         registry : Metrics::QueryRegistry,
         service_name : String = "querious",
@@ -159,6 +178,8 @@ module Querious
         OtlpProto.encode_metrics(points)
       end
 
+      # Builds canonical `OtelMetricPoint` records from `registry` query/operator
+      # snapshots and optional `Arrow::MemoryPool` statistics.
       def build_points(
         registry : Metrics::QueryRegistry,
         service_name : String = "querious",

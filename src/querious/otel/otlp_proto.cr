@@ -10,9 +10,17 @@ module Querious
     # Canonical OpenTelemetry Semantic Conventions extractor covering
     # `service.*`, `http.*`, `db.*`, `rpc.*`, `messaging.*`, `k8s.*`,
     # `gen_ai.*`, `cloud.*`, `host.*`, `container.*`, `process.*`, and `faas.*`.
+    #
+    # ```
+    # attrs = Querious::Otel::SemConv.extract(
+    #   %({"http.request.method":"GET","custom.key":"ignored"}),
+    #   %({"service.name":"api"}),
+    # )
+    # ```
     module SemConv
       extend self
 
+      # Recognized OpenTelemetry Semantic Convention attribute key prefixes.
       PREFIXES = {
         "service.", "http.", "url.", "network.", "server.", "client.",
         "db.", "rpc.", "messaging.", "k8s.",
@@ -28,6 +36,7 @@ module Querious
         result
       end
 
+      # Returns `true` if `key` starts with any prefix in `PREFIXES`.
       def semconv_key?(key : String) : Bool
         PREFIXES.any? { |p| key.starts_with?(p) }
       end
@@ -47,6 +56,11 @@ module Querious
     # Deterministic series & resource identity computation preventing multi-pod
     # metric collisions by incorporating `tenant_id` + `resource_id` + `metric_name`
     # + sorted datapoint attributes.
+    #
+    # ```
+    # res_id = Querious::Otel::SeriesIdentity.compute_resource_id(%({"service.name":"api"}))
+    # sid = Querious::Otel::SeriesIdentity.compute_series_id("acme", res_id, "cpu_usage", %({"host":"a"}))
+    # ```
     module SeriesIdentity
       extend self
 
@@ -101,24 +115,46 @@ module Querious
 
     # `google.rpc.Status` wire representation for OTLP/HTTP protobuf & JSON error responses,
     # delegating protobuf wire encoding/decoding to `::OTLP::Protobuf`.
+    #
+    # ```
+    # status = Querious::Otel::RpcStatus.new(
+    #   Querious::Otel::RpcStatus::CODE_INVALID_ARGUMENT,
+    #   "Invalid OTLP payload",
+    # )
+    # roundtrip = Querious::Otel::RpcStatus.from_proto(status.to_proto)
+    # ```
     struct RpcStatus
-      # Standard gRPC / google.rpc.Code values
-      CODE_OK                 = ::OTLP::RpcStatus::CODE_OK
-      CODE_CANCELLED          = ::OTLP::RpcStatus::CODE_CANCELLED
-      CODE_UNKNOWN            = ::OTLP::RpcStatus::CODE_UNKNOWN
-      CODE_INVALID_ARGUMENT   = ::OTLP::RpcStatus::CODE_INVALID_ARGUMENT
-      CODE_DEADLINE_EXCEEDED  = ::OTLP::RpcStatus::CODE_DEADLINE_EXCEEDED
-      CODE_NOT_FOUND          = ::OTLP::RpcStatus::CODE_NOT_FOUND
-      CODE_PERMISSION_DENIED  = ::OTLP::RpcStatus::CODE_PERMISSION_DENIED
+      # gRPC status code `OK` (`0`).
+      CODE_OK = ::OTLP::RpcStatus::CODE_OK
+      # gRPC status code `CANCELLED` (`1`).
+      CODE_CANCELLED = ::OTLP::RpcStatus::CODE_CANCELLED
+      # gRPC status code `UNKNOWN` (`2`).
+      CODE_UNKNOWN = ::OTLP::RpcStatus::CODE_UNKNOWN
+      # gRPC status code `INVALID_ARGUMENT` (`3`).
+      CODE_INVALID_ARGUMENT = ::OTLP::RpcStatus::CODE_INVALID_ARGUMENT
+      # gRPC status code `DEADLINE_EXCEEDED` (`4`).
+      CODE_DEADLINE_EXCEEDED = ::OTLP::RpcStatus::CODE_DEADLINE_EXCEEDED
+      # gRPC status code `NOT_FOUND` (`5`).
+      CODE_NOT_FOUND = ::OTLP::RpcStatus::CODE_NOT_FOUND
+      # gRPC status code `PERMISSION_DENIED` (`7`).
+      CODE_PERMISSION_DENIED = ::OTLP::RpcStatus::CODE_PERMISSION_DENIED
+      # gRPC status code `RESOURCE_EXHAUSTED` (`8`).
       CODE_RESOURCE_EXHAUSTED = ::OTLP::RpcStatus::CODE_RESOURCE_EXHAUSTED
-      CODE_INTERNAL           = ::OTLP::RpcStatus::CODE_INTERNAL
-      CODE_UNAVAILABLE        = ::OTLP::RpcStatus::CODE_UNAVAILABLE
-      CODE_UNAUTHENTICATED    = ::OTLP::RpcStatus::CODE_UNAUTHENTICATED
+      # gRPC status code `INTERNAL` (`13`).
+      CODE_INTERNAL = ::OTLP::RpcStatus::CODE_INTERNAL
+      # gRPC status code `UNAVAILABLE` (`14`).
+      CODE_UNAVAILABLE = ::OTLP::RpcStatus::CODE_UNAVAILABLE
+      # gRPC status code `UNAUTHENTICATED` (`16`).
+      CODE_UNAUTHENTICATED = ::OTLP::RpcStatus::CODE_UNAUTHENTICATED
 
+      # Numeric `google.rpc.Code` status value.
       getter code : Int32
+      # Human-readable error message.
       getter message : String
+      # Optional serialized `google.protobuf.Any` error detail payloads.
       getter details : Array(Bytes)
 
+      # Creates a new `RpcStatus` with `code`, `message`, and optional binary `details`.
       def initialize(
         @code : Int32,
         @message : String,
@@ -126,17 +162,20 @@ module Querious
       )
       end
 
+      # Encodes this status as a `google.rpc.Status` Protobuf message.
       def to_proto : Bytes
         anys = @details.empty? ? ([] of ::Protobuf::Any) : @details.map { |d| ::Protobuf::Any.from_proto(d) }
         ::OTLP::Protobuf.encode_rpc_status(::OTLP::RpcStatus.new(@code, @message, anys))
       end
 
+      # Decodes a `google.rpc.Status` Protobuf message into an `RpcStatus`.
       def self.from_proto(bytes : Bytes) : RpcStatus
         decoded = ::OTLP::Protobuf.decode_rpc_status(bytes)
         raw_details = decoded.details.empty? ? ([] of Bytes) : decoded.details.map(&.to_proto)
         new(decoded.code, decoded.message, raw_details)
       end
 
+      # Serializes `code` and `message` as a JSON object via `json`.
       def to_json(json : JSON::Builder) : Nil
         json.object do
           json.field "code", @code
@@ -147,11 +186,16 @@ module Querious
 
     # Span Event (`opentelemetry.proto.trace.v1.Span.Event`).
     struct OtelSpanEvent
+      # Event timestamp in nanoseconds since the Unix epoch.
       getter time_unix_nano : Int64
+      # Event name (e.g. `"exception"`).
       getter name : String
+      # JSON object of event attributes.
       getter attributes_json : String
+      # Count of event attributes dropped by the instrumentation SDK.
       getter dropped_attributes_count : UInt32
 
+      # Creates a new `OtelSpanEvent`.
       def initialize(
         @time_unix_nano : Int64 = 0_i64,
         @name : String = "",
@@ -160,6 +204,7 @@ module Querious
       )
       end
 
+      # Serializes this span event to JSON via `json`.
       def to_json(json : JSON::Builder) : Nil
         json.object do
           json.field "time_unix_nano", @time_unix_nano
@@ -172,13 +217,20 @@ module Querious
 
     # Span Link (`opentelemetry.proto.trace.v1.Span.Link`).
     struct OtelSpanLink
+      # Hex-encoded trace identifier of the linked span.
       getter trace_id : String
+      # Hex-encoded span identifier of the linked span.
       getter span_id : String
+      # W3C `tracestate` header associated with the link.
       getter trace_state : String
+      # JSON object of link attributes.
       getter attributes_json : String
+      # Count of link attributes dropped by the instrumentation SDK.
       getter dropped_attributes_count : UInt32
+      # W3C trace flags bitmask attached to the link.
       getter flags : UInt32
 
+      # Creates a new `OtelSpanLink`.
       def initialize(
         @trace_id : String = "",
         @span_id : String = "",
@@ -189,6 +241,7 @@ module Querious
       )
       end
 
+      # Serializes this span link to JSON via `json`.
       def to_json(json : JSON::Builder) : Nil
         json.object do
           json.field "trace_id", @trace_id
@@ -203,12 +256,16 @@ module Querious
 
     # Summary quantile (`SummaryDataPoint.ValueAtQuantile`).
     struct OtelSummaryQuantile
+      # Quantile rank in `0.0..1.0` (e.g. `0.5`, `0.99`).
       getter quantile : Float64
+      # Observed value at `quantile`.
       getter value : Float64
 
+      # Creates a new `OtelSummaryQuantile` pair.
       def initialize(@quantile : Float64, @value : Float64)
       end
 
+      # Serializes this quantile entry to JSON via `json`.
       def to_json(json : JSON::Builder) : Nil
         json.object do
           json.field "quantile", @quantile
@@ -219,12 +276,18 @@ module Querious
 
     # Metric Exemplar (`opentelemetry.proto.metrics.v1.Exemplar`).
     struct OtelExemplar
+      # Exemplar measurement timestamp in nanoseconds since the Unix epoch.
       getter time_unix_nano : Int64
+      # Measured exemplar numeric value.
       getter value : Float64
+      # Hex-encoded trace ID correlated with this exemplar.
       getter trace_id : String
+      # Hex-encoded span ID correlated with this exemplar.
       getter span_id : String
+      # JSON object of filtered attributes attached to this exemplar.
       getter filtered_attributes_json : String
 
+      # Creates a new `OtelExemplar`.
       def initialize(
         @time_unix_nano : Int64 = 0_i64,
         @value : Float64 = 0.0,
@@ -234,6 +297,7 @@ module Querious
       )
       end
 
+      # Serializes this exemplar to JSON via `json`.
       def to_json(json : JSON::Builder) : Nil
         json.object do
           json.field "time_unix_nano", @time_unix_nano
@@ -247,26 +311,46 @@ module Querious
 
     # Canonical OpenTelemetry log record (full v1/v2 spec, backward-compatible with `otel_logs`).
     struct OtelLogRecord
+      # Event timestamp in nanoseconds since the Unix epoch (falls back to `observed_time_unix_nano`).
       getter time_unix_nano : Int64
+      # Collector/SDK observation timestamp in nanoseconds since the Unix epoch.
       getter observed_time_unix_nano : Int64
+      # OpenTelemetry severity number (`0`..`24`).
       getter severity_number : Int32
+      # Human-readable severity label (e.g. `"INFO"`, `"ERROR"`).
       getter severity_text : String
+      # Logical service name extracted from `service.name` resource attribute.
       getter service_name : String
+      # Stringified log message body.
       getter body : String
+      # OTLP `AnyValue` kind of the original log body (`"string"`, `"kvlist"`, `"array"`, `"int"`, `"double"`, `"bool"`, `"bytes"`, `"empty"`).
       getter body_type : String
+      # Lossless JSON serialization of the original structured or scalar log body.
       getter body_json : String
+      # Optional OTLP v1.3+ semantic event name.
       getter event_name : String
+      # Correlated hex-encoded 16-byte trace ID, if present.
       getter trace_id : String
+      # Correlated hex-encoded 8-byte span ID, if present.
       getter span_id : String
+      # W3C trace flags bitmask.
       getter trace_flags : UInt32
+      # Count of log attributes dropped by the instrumentation SDK.
       getter dropped_attributes_count : UInt32
+      # OpenTelemetry schema URL from the enclosing scope or resource.
       getter schema_url : String
+      # JSON object of log record attributes.
       getter attributes_json : String
+      # JSON object of resource attributes.
       getter resource_attributes_json : String
+      # Instrumentation scope name.
       getter scope_name : String
+      # Instrumentation scope version.
       getter scope_version : String
+      # Multi-tenant isolation identifier (defaults to `"default"`).
       getter tenant_id : String
 
+      # Creates a new `OtelLogRecord`.
       def initialize(
         @time_unix_nano : Int64 = 0_i64,
         @severity_number : Int32 = 0,
@@ -296,42 +380,79 @@ module Querious
     # ExponentialHistogram, Summary, Exemplars, metadata, and series identity;
     # 100% backward-compatible with existing `OtelMetricPoint` constructors).
     struct OtelMetricPoint
+      # Data point end/observation timestamp in nanoseconds since the Unix epoch.
       getter time_unix_nano : Int64
+      # Data point start timestamp in nanoseconds since the Unix epoch (for cumulative/delta windows).
       getter start_time_unix_nano : Int64
+      # Logical service name extracted from `service.name` resource attribute.
       getter service_name : String
+      # Metric instrument name.
       getter name : String
+      # Metric kind (`"gauge"`, `"sum"`, `"histogram"`, `"exponential_histogram"`, `"summary"`).
       getter metric_type : String
+      # Primary scalar value (for histograms/summaries, equals `sum || count`).
       getter value : Float64
+      # Measurement unit string (UCUM/OTel convention).
       getter unit : String
+      # Human-readable metric description.
       getter description : String
+      # JSON object of metric-level metadata attributes.
       getter metadata_json : String
+      # JSON object of datapoint attributes.
       getter attributes_json : String
+      # JSON object of resource attributes.
       getter resource_attributes_json : String
+      # Deterministic 16-hex-character resource identity hash.
       getter resource_id : String
+      # Instrumentation scope name.
       getter scope_name : String
+      # Instrumentation scope version.
       getter scope_version : String
+      # OpenTelemetry schema URL from the enclosing scope or resource.
       getter schema_url : String
+      # Multi-tenant isolation identifier (defaults to `"default"`).
       getter tenant_id : String
+      # Deterministic 64-bit series identity hash computed by `SeriesIdentity.compute_series_id`.
       getter series_id : UInt64
+      # OTLP `AggregationTemporality` integer (`0` = unspecified, `1` = delta, `2` = cumulative).
       getter aggregation_temporality : Int32
+      # Whether a `sum` metric is monotonic (counter).
       getter? is_monotonic : Bool
+      # OTLP `DataPointFlags` bitmask.
       getter flags : UInt32
+      # Observation count for histogram, exponential histogram, and summary points.
       getter count : UInt64?
+      # Sum of observations for histogram, exponential histogram, and summary points.
       getter sum : Float64?
+      # Minimum observed value for histogram and exponential histogram points.
       getter min : Float64?
+      # Maximum observed value for histogram and exponential histogram points.
       getter max : Float64?
+      # Explicit histogram bucket observation counts.
       getter bucket_counts : Array(UInt64)
+      # Explicit histogram upper bucket boundaries.
       getter explicit_bounds : Array(Float64)
+      # Exponential histogram scale factor.
       getter scale : Int32?
+      # Exponential histogram zero-bucket observation count.
       getter zero_count : UInt64?
+      # Exponential histogram zero-bucket threshold width.
       getter zero_threshold : Float64?
+      # Starting bucket index offset for positive exponential histogram buckets.
       getter positive_offset : Int32?
+      # Bucket counts for positive exponential histogram buckets.
       getter positive_bucket_counts : Array(UInt64)
+      # Starting bucket index offset for negative exponential histogram buckets.
       getter negative_offset : Int32?
+      # Bucket counts for negative exponential histogram buckets.
       getter negative_bucket_counts : Array(UInt64)
+      # Quantile value entries for `summary` metrics.
       getter quantile_values : Array(OtelSummaryQuantile)
+      # Trace-linked exemplars attached to this data point.
       getter exemplars : Array(OtelExemplar)
 
+      # Creates a new `OtelMetricPoint`, automatically deriving `resource_id` and
+      # `series_id` when not explicitly provided.
       def initialize(
         @time_unix_nano : Int64 = 0_i64,
         @service_name : String = "",
@@ -378,32 +499,58 @@ module Querious
     # flags, kind, events, links + Link.flags, schema_url, dropped_*_count,
     # resource/scope metadata; 100% backward-compatible with `otel_traces`).
     struct OtelSpan
+      # Span start timestamp in nanoseconds since the Unix epoch.
       getter start_time_unix_nano : Int64
+      # Span end timestamp in nanoseconds since the Unix epoch.
       getter end_time_unix_nano : Int64
+      # Computed span duration in nanoseconds (`end_time_unix_nano - start_time_unix_nano`).
       getter duration_ns : Int64
+      # Logical service name extracted from `service.name` resource attribute.
       getter service_name : String
+      # Hex-encoded 16-byte OpenTelemetry trace ID.
       getter trace_id : String
+      # Hex-encoded 8-byte OpenTelemetry span ID.
       getter span_id : String
+      # Hex-encoded parent span ID (empty string for root spans).
       getter parent_span_id : String
+      # W3C `tracestate` header string.
       getter trace_state : String
+      # Operation / span name.
       getter name : String
+      # OTLP `SpanKind` integer (`0` = unspecified, `1` = internal, `2` = server, `3` = client, `4` = producer, `5` = consumer).
       getter kind : Int32
+      # OTLP `StatusCode` integer (`0` = unset, `1` = ok, `2` = error).
       getter status_code : Int32
+      # Human-readable status description (populated on error spans).
       getter status_message : String
+      # W3C trace flags bitmask.
       getter flags : UInt32
+      # JSON object of span attributes.
       getter attributes_json : String
+      # JSON object of resource attributes.
       getter resource_attributes_json : String
+      # Instrumentation scope name.
       getter scope_name : String
+      # Instrumentation scope version.
       getter scope_version : String
+      # JSON object of instrumentation scope attributes.
       getter scope_attributes_json : String
+      # OpenTelemetry schema URL from the enclosing scope or resource.
       getter schema_url : String
+      # Count of span attributes dropped by the instrumentation SDK.
       getter dropped_attributes_count : UInt32
+      # Count of span events dropped by the instrumentation SDK.
       getter dropped_events_count : UInt32
+      # Count of span links dropped by the instrumentation SDK.
       getter dropped_links_count : UInt32
+      # Timestamped events recorded during this span.
       getter events : Array(OtelSpanEvent)
+      # Causal links to spans in the same or other traces.
       getter links : Array(OtelSpanLink)
+      # Multi-tenant isolation identifier (defaults to `"default"`).
       getter tenant_id : String
 
+      # Creates a new `OtelSpan`, automatically deriving `duration_ns` when omitted.
       def initialize(
         @start_time_unix_nano : Int64 = 0_i64,
         @end_time_unix_nano : Int64 = 0_i64,
@@ -436,6 +583,8 @@ module Querious
         )
       end
 
+      # Extracts recognized OpenTelemetry Semantic Convention attributes from this
+      # span's `attributes_json` and `resource_attributes_json`.
       def semconv_attributes : Hash(String, JSON::Any)
         SemConv.extract(@attributes_json, @resource_attributes_json)
       end
@@ -444,10 +593,12 @@ module Querious
     # Backwards-compatible Protobuf v3 wire writer delegating to `::Protobuf::Writer`
     # with `*_always` convenience helpers for downstream callers.
     class WireWriter < ::Protobuf::Writer
+      # Writes a Protobuf varint field at `field_num` even when `value` is `0`.
       def write_varint_field_always(field_num : Int32, value : Int64 | UInt64 | Int32 | UInt32) : Nil
         write_varint_field(field_num, value, emit_default: true)
       end
 
+      # Writes a Protobuf string field at `field_num` even when `str` is empty.
       def write_string_field_always(field_num : Int32, str : String) : Nil
         write_string_field(field_num, str, emit_empty: true)
       end
@@ -472,12 +623,17 @@ module Querious
     module OtlpProto
       extend self
 
+      # OTLP `AGGREGATION_TEMPORALITY_UNSPECIFIED` (`0`).
       AGGREGATION_TEMPORALITY_UNSPECIFIED = 0
-      AGGREGATION_TEMPORALITY_DELTA       = 1
-      AGGREGATION_TEMPORALITY_CUMULATIVE  = 2
+      # OTLP `AGGREGATION_TEMPORALITY_DELTA` (`1`).
+      AGGREGATION_TEMPORALITY_DELTA = 1
+      # OTLP `AGGREGATION_TEMPORALITY_CUMULATIVE` (`2`).
+      AGGREGATION_TEMPORALITY_CUMULATIVE = 2
 
+      # 64-bit FNV-1a initial offset basis (`0xcbf29ce484222325`).
       FNV1A_64_OFFSET_BASIS = 0xcbf29ce484222325_u64
-      FNV1A_64_PRIME        = 0x00000100000001b3_u64
+      # 64-bit FNV-1a prime multiplier (`0x00000100000001b3`).
+      FNV1A_64_PRIME = 0x00000100000001b3_u64
 
       # Computes a deterministic 64-bit FNV-1a hash for collision-free resource,
       # scope, and partition IDs (eliminating 32-bit FNV-1a's ~77k birthday cliff).
@@ -519,6 +675,7 @@ module Querious
       # Logs: ExportLogsServiceRequest (Protobuf & JSON)
       # ------------------------------------------------------------------
 
+      # Encodes `records` into an OTLP `ExportLogsServiceRequest` Protobuf payload.
       def encode_logs(records : Array(OtelLogRecord)) : Bytes
         return Bytes.empty if records.empty?
 
@@ -562,6 +719,7 @@ module Querious
         ::OTLP::Protobuf.encode_logs(::OTLP::LogsData.new(resource_logs))
       end
 
+      # Decodes an OTLP `ExportLogsServiceRequest` Protobuf payload into `OtelLogRecord`s.
       def decode_logs(bytes : Bytes, tenant_id : String = "default") : Array(OtelLogRecord)
         return [] of OtelLogRecord if bytes.empty?
         est = Math.max(16, bytes.size // 128)
@@ -580,6 +738,7 @@ module Querious
         records
       end
 
+      # Decodes an OTLP/JSON `ExportLogsServiceRequest` payload into `OtelLogRecord`s.
       def decode_logs_json(payload : String | Bytes, tenant_id : String = "default") : Array(OtelLogRecord)
         str = payload.is_a?(String) ? payload : String.new(payload)
         return [] of OtelLogRecord if str.blank?
@@ -634,6 +793,7 @@ module Querious
       # Metrics: ExportMetricsServiceRequest (Protobuf & JSON)
       # ------------------------------------------------------------------
 
+      # Encodes `points` into an OTLP `ExportMetricsServiceRequest` Protobuf payload.
       def encode_metrics(points : Array(OtelMetricPoint)) : Bytes
         return Bytes.empty if points.empty?
 
@@ -702,6 +862,7 @@ module Querious
         ::OTLP::Protobuf.encode_metrics(::OTLP::MetricsData.new(resource_metrics))
       end
 
+      # Decodes an OTLP `ExportMetricsServiceRequest` Protobuf payload into `OtelMetricPoint`s.
       def decode_metrics(bytes : Bytes, tenant_id : String = "default") : Array(OtelMetricPoint)
         return [] of OtelMetricPoint if bytes.empty?
         est = Math.max(16, bytes.size // 128)
@@ -720,6 +881,7 @@ module Querious
         points
       end
 
+      # Decodes an OTLP/JSON `ExportMetricsServiceRequest` payload into `OtelMetricPoint`s.
       def decode_metrics_json(payload : String | Bytes, tenant_id : String = "default") : Array(OtelMetricPoint)
         str = payload.is_a?(String) ? payload : String.new(payload)
         return [] of OtelMetricPoint if str.blank?
@@ -893,6 +1055,15 @@ module Querious
       # Traces: ExportTraceServiceRequest (Protobuf & JSON)
       # ------------------------------------------------------------------
 
+      # Encodes `spans` into an OTLP `ExportTraceServiceRequest` Protobuf payload
+      # using a pooled off-GC `Protobuf::FastWriter`.
+      #
+      # ```
+      # bytes = Querious::Otel::OtlpProto.encode_traces([
+      #   Querious::Otel::OtelSpan.new(service_name: "api", name: "GET /items"),
+      # ])
+      # spans = Querious::Otel::OtlpProto.decode_traces(bytes)
+      # ```
       def encode_traces(spans : Array(OtelSpan)) : Bytes
         return Bytes.empty if spans.empty?
 
@@ -903,11 +1074,16 @@ module Querious
         end
       end
 
-      EMPTY_EVENTS       = [] of OtelSpanEvent
-      EMPTY_LINKS        = [] of OtelSpanLink
-      EMPTY_EXEMPLARS    = [] of OtelExemplar
+      # :nodoc:
+      EMPTY_EVENTS = [] of OtelSpanEvent
+      # :nodoc:
+      EMPTY_LINKS = [] of OtelSpanLink
+      # :nodoc:
+      EMPTY_EXEMPLARS = [] of OtelExemplar
+      # :nodoc:
       SERVICE_NAME_BYTES = "service.name".to_slice
 
+      # :nodoc:
       HEX_DIGITS_LUT = begin
         lut = StaticArray(UInt16, 256).new(0_u16)
         chars = "0123456789abcdef".to_slice
@@ -919,6 +1095,7 @@ module Querious
         lut
       end
 
+      # :nodoc:
       HEX_NIBBLE_LUT = begin
         lut = StaticArray(UInt8, 256).new(0xFF_u8)
         10.times { |i| lut['0'.ord + i] = i.to_u8 }
@@ -1165,6 +1342,7 @@ module Querious
         end
       end
 
+      # :nodoc:
       @[AlwaysInline]
       def fast_hexstring(bytes : Bytes) : String
         len = bytes.size
@@ -1200,6 +1378,7 @@ module Querious
         end
       end
 
+      # Decodes an OTLP `ExportTraceServiceRequest` Protobuf payload into `OtelSpan`s.
       def decode_traces(bytes : Bytes, tenant_id : String = "default") : Array(OtelSpan)
         return [] of OtelSpan if bytes.empty?
         est = Math.max(16, bytes.size // 128)
@@ -1218,6 +1397,7 @@ module Querious
         spans
       end
 
+      # Decodes an OTLP/JSON `ExportTraceServiceRequest` payload into `OtelSpan`s.
       def decode_traces_json(payload : String | Bytes, tenant_id : String = "default") : Array(OtelSpan)
         str = payload.is_a?(String) ? payload : String.new(payload)
         return [] of OtelSpan if str.blank?
@@ -1292,11 +1472,14 @@ module Querious
       # Shared `::OTLP` <-> `JSON::Any` / Flattened Row Conversion Helpers
       # ------------------------------------------------------------------
 
+      # Converts an `::OTLP::AnyValue` into a `JSON::Any` value.
       def otlp_any_to_json(val : ::OTLP::AnyValue?) : JSON::Any
         _kind, jv = otlp_any_to_json_typed(val)
         jv
       end
 
+      # Converts an `::OTLP::AnyValue` into `{kind, json_value}` where `kind` is one of
+      # `"empty"`, `"string"`, `"bool"`, `"int"`, `"double"`, `"bytes"`, `"array"`, or `"kvlist"`.
       def otlp_any_to_json_typed(val : ::OTLP::AnyValue?) : {String, JSON::Any}
         return {"empty", JSON::Any.new("")} unless val
         case raw = val.raw
@@ -1323,12 +1506,14 @@ module Querious
         end
       end
 
+      # Converts an `::OTLP::AnyValue` log body into `{body_type, body_string, body_json}`.
       def otlp_any_to_body(val : ::OTLP::AnyValue?) : {String, String, String}
         kind, jv = otlp_any_to_json_typed(val)
         return {"empty", "", ""} if kind == "empty"
         {kind, any_to_string(jv), jv.to_json}
       end
 
+      # Converts a `JSON::Any` value into an `::OTLP::AnyValue`.
       def json_to_otlp_any(val : JSON::Any) : ::OTLP::AnyValue
         case raw = val.raw
         when String
@@ -1350,6 +1535,7 @@ module Querious
         end
       end
 
+      # Serializes an array of `::OTLP::KeyValue` attributes into a JSON object string.
       def otlp_kvs_to_json(kvs : Array(::OTLP::KeyValue)) : String
         return "{}" if kvs.empty?
         h = {} of String => JSON::Any
@@ -1359,6 +1545,7 @@ module Querious
         serialize_attributes(h)
       end
 
+      # Extracts `{service_name, resource_attributes_json}` from an `::OTLP::Resource`.
       def otlp_resource_to_service_and_json(res : ::OTLP::Resource?) : {String, String}
         return {"", "{}"} unless res && !res.attributes.empty?
         service_name = ""
@@ -1372,6 +1559,7 @@ module Querious
         {service_name, serialize_attributes(h)}
       end
 
+      # Parses a JSON object string into an array of `::OTLP::KeyValue` attributes.
       def json_attrs_to_otlp_kvs(attrs_json : String) : Array(::OTLP::KeyValue)
         return [] of ::OTLP::KeyValue if attrs_json.empty? || attrs_json == "{}"
         parsed = JSON.parse(attrs_json)
@@ -1386,6 +1574,7 @@ module Querious
         [] of ::OTLP::KeyValue
       end
 
+      # Builds an `::OTLP::Resource` from `service_name` and optional `res_attrs_json`.
       def build_otlp_resource(service_name : String, res_attrs_json : String = "{}") : ::OTLP::Resource?
         kvs = json_attrs_to_otlp_kvs(res_attrs_json)
         has_svc = kvs.any? { |kv| kv.key == "service.name" }
@@ -1489,6 +1678,8 @@ module Querious
       # Shared Protobuf Helpers (also usable by ProfilesCodec)
       # ------------------------------------------------------------------
 
+      # Decodes a Protobuf `opentelemetry.proto.resource.v1.Resource` message into
+      # `{service_name, attributes_json}`.
       def decode_resource(bytes : Bytes) : {String, String}
         service_name = ""
         attrs = {} of String => JSON::Any
@@ -1507,6 +1698,7 @@ module Querious
         {service_name, serialize_attributes(attrs)}
       end
 
+      # Decodes a Protobuf `InstrumentationScope` message into `{name, version, attributes_json}`.
       def decode_scope(bytes : Bytes) : {String, String, String}
         name = ""
         version = ""
@@ -1526,6 +1718,7 @@ module Querious
         {name, version, serialize_attributes(attrs)}
       end
 
+      # Decodes a Protobuf `KeyValue` message into `{key, json_value}`.
       def decode_key_value(bytes : Bytes) : {String, JSON::Any}
         key = ""
         val = JSON::Any.new("")
@@ -1540,11 +1733,13 @@ module Querious
         {key, val}
       end
 
+      # Decodes a Protobuf `AnyValue` message into a `JSON::Any` value.
       def decode_any_value(bytes : Bytes) : JSON::Any
         _kind, val = decode_any_value_typed(bytes)
         val
       end
 
+      # Decodes a Protobuf `AnyValue` message into `{kind, json_value}`.
       def decode_any_value_typed(bytes : Bytes) : {String, JSON::Any}
         kind = "empty"
         result = JSON::Any.new("")
@@ -1598,6 +1793,7 @@ module Querious
         {kind, result}
       end
 
+      # Encodes a `{key, val}` attribute pair as a Protobuf `KeyValue` message.
       def encode_key_value(key : String, val : JSON::Any) : Bytes
         w = WireWriter.new
         w.write_string_field(1, key)
@@ -1605,6 +1801,7 @@ module Querious
         w.to_slice
       end
 
+      # Encodes a `JSON::Any` value as a Protobuf `AnyValue` message.
       def encode_any_value(val : JSON::Any) : Bytes
         w = WireWriter.new
         raw = val.raw
@@ -1631,11 +1828,13 @@ module Querious
         w.to_slice
       end
 
+      # Serializes a `Hash(String, JSON::Any)` attribute map to a JSON object string (or `"{}"` when empty).
       def serialize_attributes(attrs : Hash(String, JSON::Any)) : String
         return "{}" if attrs.empty?
         attrs.to_json
       end
 
+      # Converts a `JSON::Any` scalar or composite value to its plain string representation.
       def any_to_string(val : JSON::Any) : String
         raw = val.raw
         case raw
@@ -1648,6 +1847,8 @@ module Querious
         end
       end
 
+      # Decodes an even-length hexadecimal string into raw bytes, falling back to
+      # UTF-8 slice bytes if `hex` is not valid hexadecimal.
       def hex_to_bytes(hex : String) : Bytes
         return Bytes.empty if hex.empty?
         if hex.bytesize.even? && hex.each_byte.all? { |b| hex_digit?(b) }
@@ -1657,6 +1858,7 @@ module Querious
         end
       end
 
+      # Extracts `{service_name, resource_attributes_json}` from an OTLP/JSON `resource` object.
       def extract_resource_json(resource : JSON::Any?) : {String, String}
         return {"", "{}"} unless resource
         attrs = resource["attributes"]?.try(&.as_a?)
@@ -1673,6 +1875,7 @@ module Querious
         {service_name, serialize_attributes(res)}
       end
 
+      # Extracts `{name, version, attributes_json}` from an OTLP/JSON `scope` object.
       def extract_scope_json(scope : JSON::Any?) : {String, String, String}
         return {"", "", "{}"} unless scope
         name = scope["name"]?.try(&.as_s?) || ""
@@ -1681,6 +1884,7 @@ module Querious
         {name, ver, attrs}
       end
 
+      # Converts an OTLP/JSON `attributes` array of `KeyValue` objects into a flat JSON object string.
       def parse_attributes_json(attrs_node : JSON::Any?) : String
         return "{}" unless attrs_node
         arr = attrs_node.as_a?
@@ -1695,11 +1899,13 @@ module Querious
         serialize_attributes(result)
       end
 
+      # Unwraps an OTLP/JSON `AnyValue` object (`stringValue`, `intValue`, etc.) into a `JSON::Any`.
       def parse_any_value_json(node : JSON::Any?) : JSON::Any
         _kind, val = parse_any_value_typed_json(node)
         val
       end
 
+      # Coerces a JSON number or numeric string into `Int64` (defaulting to `0`).
       def parse_json_i64(node : JSON::Any?) : Int64
         return 0_i64 unless node
         case raw = node.raw
@@ -1710,6 +1916,7 @@ module Querious
         end
       end
 
+      # Coerces a non-negative JSON number or numeric string into `UInt64` (defaulting to `0`).
       def parse_json_u64(node : JSON::Any?) : UInt64
         return 0_u64 unless node
         case raw = node.raw
@@ -1720,6 +1927,7 @@ module Querious
         end
       end
 
+      # Coerces a non-negative JSON number or numeric string into `UInt32` (defaulting to `0`).
       def parse_json_u32(node : JSON::Any?) : UInt32
         return 0_u32 unless node
         case raw = node.raw
@@ -1730,6 +1938,7 @@ module Querious
         end
       end
 
+      # Coerces a JSON number or numeric string into `Float64` (defaulting to `0.0`).
       def parse_json_f64(node : JSON::Any?) : Float64
         return 0.0 unless node
         case raw = node.raw

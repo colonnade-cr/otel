@@ -10,17 +10,36 @@ module Querious
   module Otel
     # Normalized broker message envelope compatible with Kafka and NATS topics,
     # supporting both compact binary framing (`"QBE1"`) and JSON+Base64 encoding.
+    #
+    # ```
+    # env = Querious::Otel::BrokerEnvelope.new(
+    #   tenant_id: "acme",
+    #   signal: "traces",
+    #   encoding: "protobuf",
+    #   payload: Bytes[1, 2, 3],
+    # )
+    # decoded = Querious::Otel::BrokerEnvelope.decode(env.to_binary)
+    # ```
     struct BrokerEnvelope
-      BINARY_MAGIC   = "QBE1".to_slice
+      # 4-byte magic prefix (`"QBE1"`) identifying binary-framed envelopes.
+      BINARY_MAGIC = "QBE1".to_slice
+      # Binary wire format version number (`1`).
       BINARY_VERSION = 1_u8
 
+      # Owning tenant identifier.
       getter tenant_id : String
+      # OTLP signal name (e.g. `"traces"`, `"logs"`, `"metrics"`, `"profiles"`).
       getter signal : String
+      # Payload encoding identifier (e.g. `"protobuf"`, `"json"`).
       getter encoding : String
+      # Raw serialized telemetry payload bytes.
       getter payload : Bytes
+      # Optional broker/consistent-hash partition routing key.
       getter partition_key : String
+      # Ingestion receipt timestamp in nanoseconds since the Unix epoch.
       getter received_at_ns : Int64
 
+      # Creates a new `BrokerEnvelope` wrapping a telemetry batch payload.
       def initialize(
         @tenant_id : String,
         @signal : String,
@@ -94,6 +113,7 @@ module Querious
         end
       end
 
+      # Encodes the envelope as UTF-8 JSON bytes with a Base64-encoded payload.
       def to_json_bytes : Bytes
         to_json_string.to_slice
       end
@@ -156,15 +176,24 @@ module Querious
 
     # Point-in-time metrics snapshot for `BrokerIngestBridge`.
     struct BrokerBridgeStats
+      # Cumulative number of envelopes accepted into the queue or processed synchronously.
       getter enqueued_messages : Int64
+      # Cumulative number of envelopes successfully handled by the batch callback.
       getter processed_messages : Int64
+      # Cumulative number of telemetry events returned by the batch callback.
       getter processed_events : Int64
+      # Cumulative number of envelopes that exhausted retries and failed.
       getter failed_messages : Int64
+      # Cumulative number of envelopes dropped due to full queue, timeout, or closed bridge.
       getter dropped_messages : Int64
+      # Cumulative number of backpressure occurrences observed during `#submit`.
       getter backpressure_events : Int64
+      # Current number of envelopes queued or actively being processed.
       getter in_flight : Int64
+      # Cumulative payload bytes processed across successful envelopes.
       getter bytes_processed : Int64
 
+      # Creates a new `BrokerBridgeStats` snapshot with all counters populated.
       def initialize(
         @enqueued_messages : Int64,
         @processed_messages : Int64,
@@ -182,14 +211,30 @@ module Querious
     # `BrokerEnvelope` messages (Kafka/NATS JSON or binary frames) and dispatching
     # batches with bounded-channel backpressure, worker concurrency, retries, and
     # Prometheus metrics into any `on_batch : Proc(String, String, Bytes, Int64)`.
+    #
+    # ```
+    # bridge = Querious::Otel::BrokerIngestBridge.new(
+    #   on_batch: ->(tenant : String, signal : String, payload : Bytes) { 1_i64 },
+    #   worker_count: 2,
+    # ).start
+    # bridge.submit(Querious::Otel::BrokerEnvelope.new("acme", "logs", "protobuf", Bytes.empty))
+    # bridge.stop
+    # ```
     class BrokerIngestBridge
+      # Callback invoked per envelope with `(tenant_id, signal, payload)` returning accepted event count.
       alias BatchHandler = Proc(String, String, Bytes, Int64)
+      # Callback invoked when an envelope exhausts retries with `(envelope, exception)`.
       alias ErrorHandler = Proc(BrokerEnvelope, Exception, Nil)
 
+      # Maximum number of envelopes buffered in the internal bounded channel.
       getter queue_capacity : Int32
+      # Number of concurrent worker fibers consuming queued envelopes.
       getter worker_count : Int32
+      # Whether `#submit` immediately drops envelopes when the queue is full instead of blocking.
       getter? drop_on_full : Bool
+      # Maximum number of retry attempts after an initial handler failure.
       getter max_retries : Int32
+      # Base backoff interval (doubled exponentially per retry attempt).
       getter retry_backoff : Time::Span
 
       @on_batch : BatchHandler
@@ -209,6 +254,8 @@ module Querious
       @in_flight = Atomic(Int64).new(0_i64)
       @bytes_processed = Atomic(Int64).new(0_i64)
 
+      # Creates a new `BrokerIngestBridge` dispatching envelopes to `on_batch`.
+      # Raises `ArgumentError` if `queue_capacity < 1`, `worker_count < 1`, or `max_retries < 0`.
       def initialize(
         @on_batch : BatchHandler,
         @queue_capacity : Int32 = 1_024,
@@ -225,6 +272,7 @@ module Querious
         @queue = Channel(BrokerEnvelope).new(@queue_capacity)
       end
 
+      # Returns `true` while background workers are running and the bridge is not closed.
       def running? : Bool
         @running.get && !@closed.get
       end
@@ -326,6 +374,7 @@ module Querious
         dispatch_envelope(envelope)
       end
 
+      # Returns an atomic point-in-time `BrokerBridgeStats` snapshot.
       def stats : BrokerBridgeStats
         BrokerBridgeStats.new(
           enqueued_messages: @enqueued_messages.get,
@@ -339,6 +388,7 @@ module Querious
         )
       end
 
+      # Renders bridge throughput, backpressure, and error counters in Prometheus text format.
       def to_prometheus : String
         s = stats
         String.build do |io|
@@ -398,24 +448,36 @@ module Querious
 
     # Target ingester replica selected by `OtlpDistributor`'s consistent-hash router.
     struct ReplicaTarget
+      # Unique identifier for this ingester replica node.
       getter node_id : String
+      # Base HTTP/HTTPS OTLP endpoint URL (e.g. `"http://10.0.0.1:4318"`).
       getter endpoint : String
+      # Whether this target represents the local ingester process.
       getter? local : Bool
 
+      # Creates a new `ReplicaTarget` for `node_id` at `endpoint`.
       def initialize(@node_id : String, @endpoint : String, @local : Bool = false)
       end
     end
 
     # Outcome of a quorum-replicated OTLP fan-out across replica ingesters.
     struct DistributeResult
+      # Number of replicas that successfully acknowledged the batch.
       getter acked_replicas : Int32
+      # Minimum acknowledgements required for write quorum.
       getter required_quorum : Int32
+      # Total number of replica targets attempted.
       getter total_replicas : Int32
+      # Maximum number of accepted events reported by acknowledging replicas.
       getter events_accepted : Int64
+      # Node identifiers of replicas that acknowledged the batch.
       getter acked_nodes : Array(String)
+      # Map of failed node identifiers to their error descriptions.
       getter failed_nodes : Hash(String, String)
+      # Whether the local fallback ingester was invoked to help satisfy quorum.
       getter? local_fallback_used : Bool
 
+      # Creates a new `DistributeResult` summarizing a replica fan-out attempt.
       def initialize(
         @acked_replicas : Int32,
         @required_quorum : Int32,
@@ -427,6 +489,7 @@ module Querious
       )
       end
 
+      # Returns `true` if `acked_replicas >= required_quorum`.
       def quorum_met? : Bool
         @acked_replicas >= @required_quorum
       end
@@ -435,8 +498,10 @@ module Querious
     # Raised by `OtlpDistributor#distribute!` when fewer than `write_quorum`
     # replicas acknowledged an OTLP write batch.
     class QuorumFailedError < Querious::Error
+      # Detailed `DistributeResult` describing acknowledged and failed replicas.
       getter result : DistributeResult
 
+      # Creates a new `QuorumFailedError` wrapping `result` and an optional `message`.
       def initialize(@result : DistributeResult, message : String? = nil)
         super(message || "OTLP distributor write quorum not met (#{@result.acked_replicas}/#{@result.required_quorum} acked)")
       end
@@ -458,15 +523,24 @@ module Querious
     # distributor = Querious::Otel::OtlpDistributor.new(router, replication_factor: 2, write_quorum: 1)
     # ```
     class OtlpDistributor
+      # Router callback `(tenant_id, signal, partition_key, rf)` returning target replicas.
       alias RouteReplicasProc = Proc(String, String, String, Int32, Array(ReplicaTarget))
+      # Custom remote forwarding callback `(target, tenant_id, signal, content_type, payload)` returning accepted event count.
       alias RemoteForwardProc = Proc(ReplicaTarget, String, String, String, Bytes, Int64)
+      # Local ingest callback `(tenant_id, signal, content_type, payload)` returning accepted event count.
       alias LocalIngestProc = Proc(String, String, String, Bytes, Int64)
 
+      # Target replication factor (`RF`) requested from the replica router.
       getter replication_factor : Int32
+      # Maximum number of retries per remote replica on transient forwarding failure.
       getter max_retries : Int32
+      # Base exponential backoff interval between replica retry attempts.
       getter retry_backoff : Time::Span
+      # Connect and read timeout applied to default HTTP replica forwarding requests.
       getter forward_timeout : Time::Span
+      # Whether local ingestion may be used as a fallback when remote peers fail or are absent.
       getter? allow_local_fallback : Bool
+      # Optional bearer token sent in `Authorization` headers when forwarding over HTTP.
       getter auth_token : String?
 
       @route_replicas : RouteReplicasProc
@@ -481,6 +555,8 @@ module Querious
       @replica_retries = Atomic(Int64).new(0_i64)
       @local_fallbacks = Atomic(Int64).new(0_i64)
 
+      # Creates a new `OtlpDistributor` using `route_replicas` to pick targets per write.
+      # Raises `ArgumentError` if `replication_factor < 1`, `max_retries < 0`, or `write_quorum < 1`.
       def initialize(
         @route_replicas : RouteReplicasProc,
         @replication_factor : Int32 = 3,
@@ -502,26 +578,32 @@ module Querious
         @configured_quorum = write_quorum
       end
 
+      # Returns the configured write quorum, or majority quorum `(rf // 2) + 1` by default.
       def write_quorum(rf : Int32 = @replication_factor) : Int32
         @configured_quorum || ((rf // 2) + 1)
       end
 
+      # Returns the cumulative number of `#distribute` / `#distribute!` calls.
       def requests_total : Int64
         @requests_total.get
       end
 
+      # Returns the cumulative number of fan-out writes that satisfied quorum.
       def quorum_succeeded : Int64
         @quorum_succeeded.get
       end
 
+      # Returns the cumulative number of fan-out writes that failed to reach quorum.
       def quorum_failed : Int64
         @quorum_failed.get
       end
 
+      # Returns the cumulative number of replica retry attempts performed.
       def replica_retries : Int64
         @replica_retries.get
       end
 
+      # Returns the cumulative number of times local fallback ingestion was invoked.
       def local_fallbacks : Int64
         @local_fallbacks.get
       end
@@ -695,6 +777,7 @@ module Querious
         res
       end
 
+      # Renders distributor request, quorum, retry, and fallback counters in Prometheus text format.
       def to_prometheus : String
         String.build do |io|
           io << "# TYPE querious_otlp_distributor_requests_total counter\n"
