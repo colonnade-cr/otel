@@ -446,6 +446,17 @@ module Querious
     # to `RF` replica ingesters selected by `route_replicas(tenant_id, signal, partition_key, rf)`
     # with quorum acknowledgement (`write_quorum = (rf // 2) + 1`), bounded retries,
     # and optional local fallback when remote peers are unreachable.
+    #
+    # ```
+    # peers = [
+    #   Querious::Otel::ReplicaTarget.new("ingester-1", "http://10.0.0.1:4318"),
+    #   Querious::Otel::ReplicaTarget.new("ingester-2", "http://10.0.0.2:4318"),
+    # ]
+    # router = ->(tenant : String, signal : String, key : String, rf : Int32) {
+    #   Querious::Otel::OtlpDistributor.consistent_hash_replicas(peers, tenant, signal, key, rf)
+    # }
+    # distributor = Querious::Otel::OtlpDistributor.new(router, replication_factor: 2, write_quorum: 1)
+    # ```
     class OtlpDistributor
       alias RouteReplicasProc = Proc(String, String, String, Int32, Array(ReplicaTarget))
       alias RemoteForwardProc = Proc(ReplicaTarget, String, String, String, Bytes, Int64)

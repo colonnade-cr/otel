@@ -442,7 +442,7 @@ module Querious
     end
 
     # Backwards-compatible Protobuf v3 wire writer delegating to `::Protobuf::Writer`
-    # with `*_always` convenience helpers for downstream callers (`sequins-core`, specs).
+    # with `*_always` convenience helpers for downstream callers.
     class WireWriter < ::Protobuf::Writer
       def write_varint_field_always(field_num : Int32, value : Int64 | UInt64 | Int32 | UInt32) : Nil
         write_varint_field(field_num, value, emit_default: true)
@@ -456,11 +456,19 @@ module Querious
     # Backwards-compatible Protobuf v3 wire reader alias delegating directly to `::Protobuf::Reader`.
     alias WireReader = ::Protobuf::Reader
 
-    # Official OpenTelemetry OTLP v1/v2 Protobuf & JSON wire codecs for:
+    # Official OpenTelemetry OTLP v1/v2 Protobuf & JSON wire codecs (backed by
+    # `Qard/otlp.cr` and `Qard/protobuf.cr`) for:
     # - `ExportLogsServiceRequest` (`opentelemetry.proto.collector.logs.v1`)
     # - `ExportMetricsServiceRequest` (`opentelemetry.proto.collector.metrics.v1`)
     # - `ExportTraceServiceRequest` (`opentelemetry.proto.collector.trace.v1`)
     # - `Export*ServiceResponse` (`partial_success`) & `google.rpc.Status`
+    #
+    # ```
+    # bytes = Querious::Otel::OtlpProto.encode_logs([
+    #   Querious::Otel::OtelLogRecord.new(service_name: "api", body: "started"),
+    # ])
+    # records = Querious::Otel::OtlpProto.decode_logs(bytes)
+    # ```
     module OtlpProto
       extend self
 

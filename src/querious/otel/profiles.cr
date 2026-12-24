@@ -4,6 +4,7 @@ require "./compression"
 
 module Querious
   module Otel
+    # Sample value type descriptor (`type_name` and `unit`) inside an OTLP or pprof profile.
     struct ProfileValueType
       getter type_name : String
       getter unit : String
@@ -29,6 +30,7 @@ module Querious
       end
     end
 
+    # Symbolized function entry referenced by `ProfileLine`.
     struct ProfileFunction
       getter name : String
       getter system_name : String
@@ -44,6 +46,7 @@ module Querious
       end
     end
 
+    # Binary memory mapping descriptor referenced by `ProfileLocation`.
     struct ProfileMapping
       getter memory_start : UInt64
       getter memory_limit : UInt64
@@ -61,6 +64,7 @@ module Querious
       end
     end
 
+    # Source line and column inside a `ProfileLocation`.
     struct ProfileLine
       getter function_index : Int32
       getter line : Int64
@@ -70,6 +74,7 @@ module Querious
       end
     end
 
+    # Instruction address and symbolized source lines inside a stack trace.
     struct ProfileLocation
       getter mapping_index : Int32
       getter address : UInt64
@@ -85,6 +90,7 @@ module Querious
       end
     end
 
+    # Trace/span correlation link attached to a profile sample.
     struct ProfileLink
       getter trace_id : String
       getter span_id : String
@@ -182,6 +188,18 @@ module Querious
     # Protobuf + JSON codec (delegating wire/JSON serialization to `::OTLP`)
     # AND Google `pprof` (`perftools.profiles.Profile`) decoder/encoder mapping
     # into canonical `OtelProfileSample` structures.
+    #
+    # ```
+    # payload = Querious::Otel::ProfilesCodec.encode_otlp_profiles([
+    #   Querious::Otel::OtelProfileSample.new(
+    #     service_name: "api",
+    #     sample_type: "cpu/nanoseconds",
+    #     values: [1_000_000_i64],
+    #     stack_trace: "main;handle_request;parse",
+    #   ),
+    # ])
+    # samples = Querious::Otel::ProfilesCodec.decode_otlp_profiles(payload)
+    # ```
     module ProfilesCodec
       extend self
 

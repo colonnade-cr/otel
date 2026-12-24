@@ -27,6 +27,15 @@ module Querious
     # - `Export*ServiceResponse` `partialSuccess` encoding & `google.rpc.Status` errors
     # - Optional TLS (`OpenSSL::SSL::Context::Server`)
     # - Optional `Security::AuthProvider` + `QuotaEnforcer` + `UsageMeter` + `Pipeline`
+    #
+    # ```
+    # hub = Querious::Otel::OtelIngestHub.new
+    # receiver = Querious::Otel::OtlpHttpReceiver.new(hub, host: "127.0.0.1", port: 0)
+    # port = receiver.start
+    # puts "Listening on http://127.0.0.1:#{port}"
+    # receiver.stop
+    # hub.close
+    # ```
     class OtlpHttpReceiver
       DEFAULT_MAX_BODY_BYTES         = 16_i64 * 1024_i64 * 1024_i64
       DEFAULT_MAX_DECOMPRESSED_BYTES = 64_i64 * 1024_i64 * 1024_i64

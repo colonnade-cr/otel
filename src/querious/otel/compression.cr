@@ -14,8 +14,7 @@ module Querious
       end
     end
 
-    # Minimal libzstd C bindings for streaming decompression with strict output
-    # byte bounds (protecting against zstd zip bombs).
+    # :nodoc:
     @[Link("zstd", pkg_config: "libzstd")]
     lib LibZstd
       struct InBuffer
@@ -40,7 +39,7 @@ module Querious
       fun get_error_name = ZSTD_getErrorName(code : LibC::SizeT) : LibC::Char*
     end
 
-    # Minimal zlib reset binding (zlib is already linked via `compress/gzip`).
+    # :nodoc:
     @[Link("z")]
     lib LibZReset
       fun inflate_reset = inflateReset(stream : LibZ::ZStream*) : LibZ::Error

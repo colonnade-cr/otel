@@ -443,6 +443,17 @@ module Querious
     # Manages bounded streaming channels for `otel_logs`, `otel_metrics`,
     # `otel_traces`, and `otel_profiles`, registers tables on any `Querious::Session`,
     # and guarantees deterministic off-GC `RecordBatch` release on shutdown.
+    #
+    # ```
+    # hub = Querious::Otel::OtelIngestHub.new
+    # session = Querious::Session.new
+    # hub.register_tables(session)
+    # hub.push_logs([Querious::Otel::OtelLogRecord.new(service_name: "api", body: "ok")])
+    # hub.finish
+    # batches = session.collect(session.sql("SELECT service_name, body FROM otel_logs"))
+    # batches.each(&.release)
+    # hub.close
+    # ```
     class OtelIngestHub
       getter pool : Arrow::MemoryPool
       getter channel_capacity : Int32

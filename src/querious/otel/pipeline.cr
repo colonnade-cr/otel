@@ -523,6 +523,18 @@ module Querious
     # Composable pre-storage telemetry ingest pipeline supporting PII redaction,
     # tail-based trace sampling, active series cardinality tracking (`SeriesStore`),
     # and forwarding into an `OtelIngestHub`.
+    #
+    # ```
+    # hub = Querious::Otel::OtelIngestHub.new
+    # pipeline = Querious::Otel::Pipeline.new(
+    #   hub,
+    #   redactor: Querious::Otel::PiiRedactor.new,
+    #   tail_sampler: Querious::Otel::TailSampler.new,
+    #   series_store: Querious::Otel::SeriesStore.new,
+    # )
+    # result = pipeline.process_logs([Querious::Otel::OtelLogRecord.new(body: "user@example.com")])
+    # hub.close
+    # ```
     class Pipeline
       getter hub : OtelIngestHub
       getter redactor : PiiRedactor?

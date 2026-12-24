@@ -90,6 +90,12 @@ module Querious
     # postings so `label_names`, `label_values`, `series`, and PromQL `series_id -> labels`
     # lookups execute without per-row `JSON.parse`. Supports `tenant_id` / `metric_name`
     # filter pushdown in `#scan` and `evict_stale(cutoff_ns)` TTL cleanup.
+    #
+    # ```
+    # store = Querious::Otel::SeriesStore.new(max_series_per_tenant: 50_000)
+    # store.record(Querious::Otel::OtelMetricPoint.new(name: "cpu_usage", value: 0.72, service_name: "api"))
+    # puts store.label_names
+    # ```
     class SeriesStore
       include TableProvider
 
@@ -154,6 +160,7 @@ module Querious
         end
       end
 
+      # Comparison operator for `SeriesStore::LabelMatcher` (`=`, `!=`, `=~`, `!~`).
       enum LabelMatchOp : UInt8
         Eq
         Neq
@@ -161,6 +168,7 @@ module Querious
         NotRegex
       end
 
+      # Single label matcher evaluated against `SeriesStore`'s inverted postings index.
       struct LabelMatcher
         getter name : String
         getter op : LabelMatchOp
