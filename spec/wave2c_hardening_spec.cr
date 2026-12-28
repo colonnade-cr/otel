@@ -88,14 +88,14 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
           ] of Arrow::ColumnArray
         )
 
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
         tbl = session.register_batches("otel_metrics", schema, [batch])
 
         sql_calls = Atomic(Int64).new(0_i64)
         executed_sql = [] of String
         executed_tenants = [] of String?
 
-        runner = Querious::Otel::PromQL::Engine::QueryRunner.new do |sql, tid, cancel|
+        runner = Colonnade::Otel::PromQL::Engine::QueryRunner.new do |sql, tid, cancel|
           sql_calls.add(1_i64)
           executed_sql << sql
           executed_tenants << tid
@@ -103,7 +103,7 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
         end
 
         begin
-          engine = Querious::Otel::PromQL::Engine.new(session, query_runner: runner)
+          engine = Colonnade::Otel::PromQL::Engine.new(session, query_runner: runner)
 
           # 60-step range query -> MUST execute ONLY ONE SQL scan!
           start_t = (base_sec + 100_i64).to_f64
@@ -160,10 +160,10 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
 
     it "resolves series_id -> pre-parsed labels from SeriesStore in O(1) without JSON.parse and isolates tenants via HttpApiHandler" do
       with_checked_pool do |pool|
-        store = Querious::Otel::SeriesStore.new
+        store = Colonnade::Otel::SeriesStore.new
         base_ns = 1_700_000_000_000_000_000_i64
 
-        pt_acme_1 = Querious::Otel::OtelMetricPoint.new(
+        pt_acme_1 = Colonnade::Otel::OtelMetricPoint.new(
           time_unix_nano: base_ns,
           service_name: "billing",
           name: "latency_ms",
@@ -172,7 +172,7 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
           attributes_json: %({"env":"prod","region":"us-east"}),
           tenant_id: "acme",
         )
-        pt_acme_2 = Querious::Otel::OtelMetricPoint.new(
+        pt_acme_2 = Colonnade::Otel::OtelMetricPoint.new(
           time_unix_nano: base_ns + 60_000_000_000_i64,
           service_name: "billing",
           name: "latency_ms",
@@ -181,7 +181,7 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
           attributes_json: %({"env":"prod","region":"us-east"}),
           tenant_id: "acme",
         )
-        pt_beta = Querious::Otel::OtelMetricPoint.new(
+        pt_beta = Colonnade::Otel::OtelMetricPoint.new(
           time_unix_nano: base_ns + 60_000_000_000_i64,
           service_name: "secret-svc",
           name: "latency_ms",
@@ -211,11 +211,11 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
           ] of Arrow::ColumnArray
         )
 
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
         tbl = session.register_batches("datapoints", dp_schema, [dp_batch])
 
         begin
-          engine = Querious::Otel::PromQL::Engine.new(
+          engine = Colonnade::Otel::PromQL::Engine.new(
             session,
             metrics_table: "datapoints",
             series_store: store,
@@ -233,7 +233,7 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
           beta_samples[0].labels["region"].should eq("eu-west")
 
           # Verify HttpApiHandler forwards tenant_id to /api/v1/query, /api/v1/query_range, /api/v1/labels, /values, /series
-          handler = Querious::Otel::PromQL::HttpApiHandler.new(engine)
+          handler = Colonnade::Otel::PromQL::HttpApiHandler.new(engine)
           call_api = ->(path : String, tid : String) {
             io = IO::Memory.new
             req = HTTP::Request.new("GET", path)
@@ -269,14 +269,14 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
 
   describe "High-Cardinality TTL SeriesStore & 64-bit FNV-1a Hashing" do
     it "computes collision-free 64-bit FNV-1a hashes via OtlpProto.fnv1a_64 and hash64" do
-      Querious::Otel::OtlpProto.fnv1a_64(Bytes.empty).should eq(0xcbf29ce484222325_u64)
-      Querious::Otel::OtlpProto.fnv1a_64("a").should eq(0xaf63dc4c8601ec8c_u64)
-      Querious::Otel::OtlpProto.fnv1a_64("foobar").should eq(0x85944171f73967e8_u64)
-      Querious::Otel::OtlpProto.hash64("foobar".to_slice).should eq(0x85944171f73967e8_u64)
+      Colonnade::Otel::OtlpProto.fnv1a_64(Bytes.empty).should eq(0xcbf29ce484222325_u64)
+      Colonnade::Otel::OtlpProto.fnv1a_64("a").should eq(0xaf63dc4c8601ec8c_u64)
+      Colonnade::Otel::OtlpProto.fnv1a_64("foobar").should eq(0x85944171f73967e8_u64)
+      Colonnade::Otel::OtlpProto.hash64("foobar".to_slice).should eq(0x85944171f73967e8_u64)
 
       seen = Set(UInt64).new(5_000)
       5_000.times do |i|
-        h = Querious::Otel::OtlpProto.fnv1a_64("k8s.pod.uid=pod-#{i};service.name=checkout")
+        h = Colonnade::Otel::OtlpProto.fnv1a_64("k8s.pod.uid=pod-#{i};service.name=checkout")
         seen.add(h)
       end
       seen.size.should eq(5_000)
@@ -284,11 +284,11 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
 
     it "maintains cached pre-parsed labels, inverted postings, evict_stale TTL cleanup, and tenant_id pushdown in SeriesStore#scan" do
       with_checked_pool do |pool|
-        store = Querious::Otel::SeriesStore.new
+        store = Colonnade::Otel::SeriesStore.new
         t_old = 1_000_000_000_i64
         t_new = 5_000_000_000_i64
 
-        old_pod = Querious::Otel::OtelMetricPoint.new(
+        old_pod = Colonnade::Otel::OtelMetricPoint.new(
           time_unix_nano: t_old,
           service_name: "web",
           name: "pod_cpu",
@@ -296,7 +296,7 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
           attributes_json: %({"pod":"ephemeral-1","env":"prod"}),
           tenant_id: "acme",
         )
-        active_pod = Querious::Otel::OtelMetricPoint.new(
+        active_pod = Colonnade::Otel::OtelMetricPoint.new(
           time_unix_nano: t_new,
           service_name: "web",
           name: "pod_cpu",
@@ -304,7 +304,7 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
           attributes_json: %({"pod":"active-1","env":"prod"}),
           tenant_id: "acme",
         )
-        other_tenant = Querious::Otel::OtelMetricPoint.new(
+        other_tenant = Colonnade::Otel::OtelMetricPoint.new(
           time_unix_nano: t_old,
           service_name: "db",
           name: "db_conn",
@@ -324,12 +324,12 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
         store.label_values("pod", tenant_id: "acme").should eq(["active-1", "ephemeral-1"])
 
         # Verify tenant_id filter pushdown in SeriesStore#supports_filter_pushdown & #scan
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
         session.register_table("otel_series", store)
 
-        col_expr = Querious::ColumnExpr.new("tenant_id")
+        col_expr = Colonnade::ColumnExpr.new("tenant_id")
         eq_filter = col_expr.eq("acme")
-        store.supports_filter_pushdown([eq_filter]).should eq([Querious::FilterPushdown::Exact])
+        store.supports_filter_pushdown([eq_filter]).should eq([Colonnade::FilterPushdown::Exact])
 
         batches = session.collect(session.sql("SELECT tenant_id, metric_name FROM otel_series WHERE tenant_id = 'acme'"))
         begin
@@ -363,8 +363,8 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
 
   describe "Per-Tenant Isolated TailSampler & Zero-Re-Encode Pipeline" do
     it "isolates traces by {tenant_id, trace_id}, prevents bursty tenant eviction, expires via O(1) FIFO Deque, and redacts in-place" do
-      sampler = Querious::Otel::TailSampler.new(
-        Querious::Otel::TailSamplerConfig.new(
+      sampler = Colonnade::Otel::TailSampler.new(
+        Colonnade::Otel::TailSamplerConfig.new(
           keep_errors: true,
           sample_rate: 1.0,
           decision_wait: 5.seconds,
@@ -376,16 +376,16 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
       t0 = Time.utc(2026, 6, 1, 12, 0, 0)
       # Quiet tenant sends 2 traces (including same trace_id "shared-tid" as noisy!)
       sampler.add_spans([
-        Querious::Otel::OtelSpan.new(trace_id: "shared-tid", span_id: "q1", tenant_id: "quiet", status_code: 1),
-        Querious::Otel::OtelSpan.new(trace_id: "quiet-2", span_id: "q2", tenant_id: "quiet", status_code: 1),
+        Colonnade::Otel::OtelSpan.new(trace_id: "shared-tid", span_id: "q1", tenant_id: "quiet", status_code: 1),
+        Colonnade::Otel::OtelSpan.new(trace_id: "quiet-2", span_id: "q2", tenant_id: "quiet", status_code: 1),
       ], now: t0).should be_empty
 
       # Noisy tenant floods 10 traces (exceeding max_traces_per_tenant = 3)
-      evicted_from_noisy = [] of Querious::Otel::OtelSpan
+      evicted_from_noisy = [] of Colonnade::Otel::OtelSpan
       10.times do |i|
         tid = i == 0 ? "shared-tid" : "noisy-#{i}"
         emitted = sampler.add_spans([
-          Querious::Otel::OtelSpan.new(trace_id: tid, span_id: "n#{i}", tenant_id: "noisy", status_code: 1),
+          Colonnade::Otel::OtelSpan.new(trace_id: tid, span_id: "n#{i}", tenant_id: "noisy", status_code: 1),
         ], now: t0 + i.milliseconds)
         evicted_from_noisy.concat(emitted)
       end
@@ -400,20 +400,20 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
       # FIFO expiry emits quiet's traces at t0 + 5s while keeping newer traces until their TTL
       t_late = t0 + 10.seconds
       sampler.add_spans([
-        Querious::Otel::OtelSpan.new(trace_id: "fresh-1", span_id: "f1", tenant_id: "quiet", status_code: 1),
+        Colonnade::Otel::OtelSpan.new(trace_id: "fresh-1", span_id: "f1", tenant_id: "quiet", status_code: 1),
       ], now: t_late).size.should eq(5) # all 5 old traces (quiet=2 + noisy=3) expired in FIFO order
       sampler.buffered_trace_count("quiet").should eq(1)
       sampler.buffered_trace_count("noisy").should eq(0)
 
       # Zero-re-encode in-place redact_spans / redact_logs on PiiRedactor & Pipeline
       with_checked_pool do |pool|
-        hub = Querious::Otel::OtelIngestHub.new(pool: pool)
+        hub = Colonnade::Otel::OtelIngestHub.new(pool: pool)
         begin
-          redactor = Querious::Otel::PiiRedactor.new
-          pipeline = Querious::Otel::Pipeline.new(hub, redactor: redactor)
+          redactor = Colonnade::Otel::PiiRedactor.new
+          pipeline = Colonnade::Otel::Pipeline.new(hub, redactor: redactor)
 
           spans = [
-            Querious::Otel::OtelSpan.new(
+            Colonnade::Otel::OtelSpan.new(
               trace_id: "t1",
               span_id: "s1",
               status_message: "user alice@corp.io failed",
@@ -428,7 +428,7 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
           JSON.parse(spans[0].attributes_json)["safe"].as_s.should eq("ok")
 
           logs = [
-            Querious::Otel::OtelLogRecord.new(
+            Colonnade::Otel::OtelLogRecord.new(
               body: "SSN 123-45-6789 leaked",
               attributes_json: %({"authorization":"Bearer tok_abc"}),
               tenant_id: "acme",
@@ -448,7 +448,7 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
   describe "BrokerIngestBridge & OtlpDistributor" do
     it "round-trips BrokerEnvelope in binary (QBE1) and JSON codecs and dispatches batches with retries, backpressure, and Prometheus metrics" do
       payload = Bytes[1_u8, 2_u8, 3_u8, 4_u8, 255_u8]
-      env = Querious::Otel::BrokerEnvelope.new(
+      env = Colonnade::Otel::BrokerEnvelope.new(
         tenant_id: "acme",
         signal: "traces",
         encoding: "protobuf",
@@ -458,7 +458,7 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
       )
 
       bin = env.to_binary
-      dec_bin = Querious::Otel::BrokerEnvelope.decode(bin)
+      dec_bin = Colonnade::Otel::BrokerEnvelope.decode(bin)
       dec_bin.tenant_id.should eq("acme")
       dec_bin.signal.should eq("traces")
       dec_bin.encoding.should eq("protobuf")
@@ -467,7 +467,7 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
       dec_bin.payload.should eq(payload)
 
       js = env.to_json_bytes
-      dec_js = Querious::Otel::BrokerEnvelope.decode(js)
+      dec_js = Colonnade::Otel::BrokerEnvelope.decode(js)
       dec_js.tenant_id.should eq("acme")
       dec_js.signal.should eq("traces")
       dec_js.payload.should eq(payload)
@@ -477,7 +477,7 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
       received = [] of {String, String, Int32}
       mu = Mutex.new
 
-      bridge = Querious::Otel::BrokerIngestBridge.new(
+      bridge = Colonnade::Otel::BrokerIngestBridge.new(
         on_batch: ->(tid : String, sig : String, bytes : Bytes) {
           n = attempts.add(1) + 1
           raise "transient broker sink error" if n == 1
@@ -503,11 +503,11 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
       st.processed_events.should eq(20_i64)
       st.failed_messages.should eq(0_i64)
       st.bytes_processed.should eq(10_i64)
-      bridge.to_prometheus.should contain("querious_broker_bridge_events_total 20")
+      bridge.to_prometheus.should contain("colonnade_broker_bridge_events_total 20")
 
       # Verify drop_on_full backpressure tracking
       gate = Channel(Nil).new
-      bp_bridge = Querious::Otel::BrokerIngestBridge.new(
+      bp_bridge = Colonnade::Otel::BrokerIngestBridge.new(
         on_batch: ->(_t : String, _s : String, _b : Bytes) {
           gate.receive?
           1_i64
@@ -527,14 +527,14 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
 
     it "fans out OTLP batches via consistent-hash OtlpDistributor with RF quorum acks, retries, and local fallback" do
       peers = [
-        Querious::Otel::ReplicaTarget.new("ingester-1", "http://10.0.0.1:4318"),
-        Querious::Otel::ReplicaTarget.new("ingester-2", "http://10.0.0.2:4318"),
-        Querious::Otel::ReplicaTarget.new("ingester-3", "http://10.0.0.3:4318"),
-        Querious::Otel::ReplicaTarget.new("ingester-4", "http://10.0.0.4:4318"),
+        Colonnade::Otel::ReplicaTarget.new("ingester-1", "http://10.0.0.1:4318"),
+        Colonnade::Otel::ReplicaTarget.new("ingester-2", "http://10.0.0.2:4318"),
+        Colonnade::Otel::ReplicaTarget.new("ingester-3", "http://10.0.0.3:4318"),
+        Colonnade::Otel::ReplicaTarget.new("ingester-4", "http://10.0.0.4:4318"),
       ]
 
-      router = Querious::Otel::OtlpDistributor::RouteReplicasProc.new do |tid, sig, pkey, rf|
-        Querious::Otel::OtlpDistributor.consistent_hash_replicas(peers, tid, sig, pkey, rf)
+      router = Colonnade::Otel::OtlpDistributor::RouteReplicasProc.new do |tid, sig, pkey, rf|
+        Colonnade::Otel::OtlpDistributor.consistent_hash_replicas(peers, tid, sig, pkey, rf)
       end
 
       # Consistent hash must be deterministic and select RF distinct replicas
@@ -548,12 +548,12 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
       flaky_node = r1[1].node_id
       flaky_attempts = Atomic(Int32).new(0)
 
-      dist = Querious::Otel::OtlpDistributor.new(
+      dist = Colonnade::Otel::OtlpDistributor.new(
         route_replicas: router,
         replication_factor: 3,
         max_retries: 2,
         retry_backoff: 1.millisecond,
-        remote_forward: ->(target : Querious::Otel::ReplicaTarget, _tid : String, _sig : String, _ct : String, _body : Bytes) {
+        remote_forward: ->(target : Colonnade::Otel::ReplicaTarget, _tid : String, _sig : String, _ct : String, _body : Bytes) {
           if target.node_id == fail_node
             raise "node down"
           elsif target.node_id == flaky_node
@@ -574,29 +574,29 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
       dist.quorum_succeeded.should eq(1_i64)
 
       # Case 2: 2 remote failures without local fallback -> QuorumFailedError!
-      fail_dist = Querious::Otel::OtlpDistributor.new(
+      fail_dist = Colonnade::Otel::OtlpDistributor.new(
         route_replicas: router,
         replication_factor: 3,
         max_retries: 0,
         allow_local_fallback: false,
-        remote_forward: ->(target : Querious::Otel::ReplicaTarget, _tid : String, _sig : String, _ct : String, _body : Bytes) {
+        remote_forward: ->(target : Colonnade::Otel::ReplicaTarget, _tid : String, _sig : String, _ct : String, _body : Bytes) {
           raise "down" unless target.node_id == r1[2].node_id
           3_i64
         },
       )
-      expect_raises(Querious::Otel::QuorumFailedError) do
+      expect_raises(Colonnade::Otel::QuorumFailedError) do
         fail_dist.distribute!("acme", "traces", Bytes[1_u8], partition_key: "trace-42")
       end
       fail_dist.quorum_failed.should eq(1_i64)
 
       # Case 3: Local fallback when 1/3 remote acks -> local adds 2nd ack to satisfy quorum=2!
       local_calls = Atomic(Int32).new(0)
-      fb_dist = Querious::Otel::OtlpDistributor.new(
+      fb_dist = Colonnade::Otel::OtlpDistributor.new(
         route_replicas: router,
         replication_factor: 3,
         max_retries: 0,
         allow_local_fallback: true,
-        remote_forward: ->(target : Querious::Otel::ReplicaTarget, _tid : String, _sig : String, _ct : String, _body : Bytes) {
+        remote_forward: ->(target : Colonnade::Otel::ReplicaTarget, _tid : String, _sig : String, _ct : String, _body : Bytes) {
           raise "down" unless target.node_id == r1[2].node_id
           4_i64
         },
@@ -613,8 +613,8 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
       fb_dist.local_fallbacks.should eq(1_i64)
 
       # Case 4: Empty peer ring -> local fallback handles standalone write cleanly!
-      empty_dist = Querious::Otel::OtlpDistributor.new(
-        route_replicas: ->(_t : String, _s : String, _k : String, _rf : Int32) { [] of Querious::Otel::ReplicaTarget },
+      empty_dist = Colonnade::Otel::OtlpDistributor.new(
+        route_replicas: ->(_t : String, _s : String, _k : String, _rf : Int32) { [] of Colonnade::Otel::ReplicaTarget },
         replication_factor: 3,
         local_ingest: ->(_tid : String, _sig : String, _ct : String, _body : Bytes) { 7_i64 },
       )
@@ -624,12 +624,12 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
       standalone.events_accepted.should eq(7_i64)
     end
 
-    it "bounds PromQL HttpApiHandler POST form body size (HTTP 413) and sends Authorization + X-Querious-Replica-Forward in OtlpDistributor#http_forward" do
+    it "bounds PromQL HttpApiHandler POST form body size (HTTP 413) and sends Authorization + X-Colonnade-Replica-Forward in OtlpDistributor#http_forward" do
       with_checked_pool do |pool|
         # 1. PromQL::HttpApiHandler bounded POST body read
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-        engine = Querious::Otel::PromQL::Engine.new(session)
-        handler = Querious::Otel::PromQL::HttpApiHandler.new(engine, max_body_bytes: 32_i64)
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        engine = Colonnade::Otel::PromQL::Engine.new(session)
+        handler = Colonnade::Otel::PromQL::HttpApiHandler.new(engine, max_body_bytes: 32_i64)
         handler.max_body_bytes.should eq(32_i64)
 
         # Oversized POST body (> 32 bytes) -> HTTP 413 Payload Too Large!
@@ -665,7 +665,7 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
         parsed_ok.status_code.should eq(200)
       end
 
-      # 2. OtlpDistributor#http_forward sends Authorization: Bearer and X-Querious-Replica-Forward: 1
+      # 2. OtlpDistributor#http_forward sends Authorization: Bearer and X-Colonnade-Replica-Forward: 1
       captured_headers = [] of HTTP::Headers
       srv = HTTP::Server.new do |ctx|
         captured_headers << ctx.request.headers.dup
@@ -678,11 +678,11 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
       Fiber.yield
 
       begin
-        target = Querious::Otel::ReplicaTarget.new("ingester-remote", "http://127.0.0.1:#{addr.port}")
+        target = Colonnade::Otel::ReplicaTarget.new("ingester-remote", "http://127.0.0.1:#{addr.port}")
         router = ->(_t : String, _s : String, _k : String, _rf : Int32) { [target] }
 
         # With auth_token configured
-        auth_dist = Querious::Otel::OtlpDistributor.new(
+        auth_dist = Colonnade::Otel::OtlpDistributor.new(
           route_replicas: router,
           replication_factor: 1,
           max_retries: 0,
@@ -693,11 +693,11 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
         res1.quorum_met?.should be_true
         captured_headers.size.should eq(1)
         captured_headers[0]["Authorization"]?.should eq("Bearer cluster-secret-42")
-        captured_headers[0]["X-Querious-Replica-Forward"]?.should eq("1")
+        captured_headers[0]["X-Colonnade-Replica-Forward"]?.should eq("1")
         captured_headers[0]["X-Scope-OrgID"]?.should eq("acme")
 
-        # Without auth_token: omits Authorization, still sends X-Querious-Replica-Forward: 1
-        no_auth_dist = Querious::Otel::OtlpDistributor.new(
+        # Without auth_token: omits Authorization, still sends X-Colonnade-Replica-Forward: 1
+        no_auth_dist = Colonnade::Otel::OtlpDistributor.new(
           route_replicas: router,
           replication_factor: 1,
           max_retries: 0,
@@ -707,7 +707,7 @@ describe "Wave 2C: Vectorized Multi-Tenant PromQL, TTL SeriesStore, Isolated Tai
         res2.quorum_met?.should be_true
         captured_headers.size.should eq(2)
         captured_headers[1]["Authorization"]?.should be_nil
-        captured_headers[1]["X-Querious-Replica-Forward"]?.should eq("1")
+        captured_headers[1]["X-Colonnade-Replica-Forward"]?.should eq("1")
         captured_headers[1]["X-Scope-OrgID"]?.should eq("beta")
       ensure
         srv.close rescue nil

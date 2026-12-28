@@ -1,8 +1,8 @@
-# querious-otel
+# colonnade-otel
 
-OpenTelemetry OTLP (Protobuf and JSON) streaming ingestion, Prometheus Remote-Write, PromQL query integration, and Prometheus/OTLP metrics export for Querious—playing the role of an embedded OpenTelemetry Collector + analytical observability ingestion layer built directly on top of a DataFusion-style SQL engine.
+OpenTelemetry OTLP (Protobuf and JSON) streaming ingestion, Prometheus Remote-Write, PromQL query integration, and Prometheus/OTLP metrics export for Colonnade—playing the role of an embedded OpenTelemetry Collector + analytical observability ingestion layer built directly on top of a DataFusion-style SQL engine.
 
-Built on [`Qard/otlp.cr`](https://github.com/Qard/otlp.cr), [`Qard/protobuf.cr`](https://github.com/Qard/protobuf.cr), [`compress-cr/zstd`](https://github.com/compress-cr/zstd) (for bounded Zstd decompression), [`querious-cr/engine`](https://github.com/querious-cr/engine), [`querious-cr/metrics`](https://github.com/querious-cr/metrics), [`querious-cr/functions`](https://github.com/querious-cr/functions), and [`querious-cr/promql`](https://github.com/querious-cr/promql).
+Built on [`Qard/otlp.cr`](https://github.com/Qard/otlp.cr), [`Qard/protobuf.cr`](https://github.com/Qard/protobuf.cr), [`compress-cr/zstd`](https://github.com/compress-cr/zstd) (for bounded Zstd decompression), [`colonnade-cr/engine`](https://github.com/colonnade-cr/engine), [`colonnade-cr/metrics`](https://github.com/colonnade-cr/metrics), [`colonnade-cr/functions`](https://github.com/colonnade-cr/functions), and [`colonnade-cr/promql`](https://github.com/colonnade-cr/promql).
 
 ## Features
 
@@ -18,32 +18,32 @@ Add this to your application's `shard.yml`:
 
 ```yaml
 dependencies:
-  querious-otel:
-    github: querious-cr/otel
+  colonnade-otel:
+    github: colonnade-cr/otel
     branch: main
 ```
 
-**Native prerequisites:** `libzstd-dev`, `pkg-config` (Zstd OTLP payloads via `compress-cr/zstd`), and `libssl-dev` (TLS and `querious-metrics`).
+**Native prerequisites:** `libzstd-dev`, `pkg-config` (Zstd OTLP payloads via `compress-cr/zstd`), and `libssl-dev` (TLS and `colonnade-metrics`).
 
 ## Quick Example
 
 ```crystal
-require "querious-otel"
+require "colonnade-otel"
 
 pool = Arrow::MemoryPool.new
-session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
 
-series_store = Querious::Otel::SeriesStore.new(max_series_per_tenant: 100_000)
-hub = Querious::Otel::OtelIngestHub.new(pool: pool, series_store: series_store)
+series_store = Colonnade::Otel::SeriesStore.new(max_series_per_tenant: 100_000)
+hub = Colonnade::Otel::OtelIngestHub.new(pool: pool, series_store: series_store)
 hub.register_tables(session)
 
-pipeline = Querious::Otel::Pipeline.new(
+pipeline = Colonnade::Otel::Pipeline.new(
   hub,
-  redactor: Querious::Otel::PiiRedactor.new,
+  redactor: Colonnade::Otel::PiiRedactor.new,
   series_store: series_store,
 )
 
-receiver = Querious::Otel::OtlpHttpReceiver.new(
+receiver = Colonnade::Otel::OtlpHttpReceiver.new(
   hub,
   host: "127.0.0.1",
   port: 4318,

@@ -1,11 +1,11 @@
 require "json"
 require "set"
 require "sync"
-require "querious-engine"
-require "querious-metrics"
+require "colonnade-engine"
+require "colonnade-metrics"
 require "./otlp_proto"
 
-module Querious
+module Colonnade
   module Otel
     # Canonical metadata entry for an active metric time series.
     # Pre-parses and caches its Prometheus-compatible label map once on creation
@@ -106,8 +106,8 @@ module Querious
     # filter pushdown in `#scan` and `evict_stale(cutoff_ns)` TTL cleanup.
     #
     # ```
-    # store = Querious::Otel::SeriesStore.new(max_series_per_tenant: 50_000)
-    # store.record(Querious::Otel::OtelMetricPoint.new(name: "cpu_usage", value: 0.72, service_name: "api"))
+    # store = Colonnade::Otel::SeriesStore.new(max_series_per_tenant: 50_000)
+    # store.record(Colonnade::Otel::OtelMetricPoint.new(name: "cpu_usage", value: 0.72, service_name: "api"))
     # puts store.label_names
     # ```
     class SeriesStore

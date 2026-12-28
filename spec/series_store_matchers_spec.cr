@@ -2,7 +2,7 @@ require "./spec_helper"
 
 describe "SeriesStore Inverted Label Matchers (=, !=, =~, !~)" do
   it "accelerates regex, negation, and empty-matching regexes with exact PromQL semantics" do
-    store = Querious::Otel::SeriesStore.new(max_series_per_tenant: 50_000_i64)
+    store = Colonnade::Otel::SeriesStore.new(max_series_per_tenant: 50_000_i64)
     base_ns = 1_700_000_000_000_000_000_i64
 
     # Insert 2,000 series across 20 services, 50 hosts, 3 envs, and an optional `region` label on half the series
@@ -15,7 +15,7 @@ describe "SeriesStore Inverted Label Matchers (=, !=, =~, !~)" do
               else
                 %({"env":"#{env}","host":"#{host}","pod":"pod-#{i}"})
               end
-      pt = Querious::Otel::OtelMetricPoint.new(
+      pt = Colonnade::Otel::OtelMetricPoint.new(
         time_unix_nano: base_ns + i.to_i64,
         service_name: svc,
         name: "http_requests_total",
@@ -29,8 +29,8 @@ describe "SeriesStore Inverted Label Matchers (=, !=, =~, !~)" do
       store.record(pt).should be_true
     end
 
-    sess = Querious::Session.new
-    engine = Querious::Otel::PromQL::Engine.new(sess, series_store: store)
+    sess = Colonnade::Session.new
+    engine = Colonnade::Otel::PromQL::Engine.new(sess, series_store: store)
     all = store.series_for_tenant("acme")
 
     selectors = [
@@ -48,7 +48,7 @@ describe "SeriesStore Inverted Label Matchers (=, !=, =~, !~)" do
     selectors.each do |sel_str|
       actual = engine.series([sel_str], tenant_id: "acme")
       # Compare against brute-force reference evaluation over all 2,000 series
-      ast = Querious::Otel::PromQL::Parser.parse(sel_str).as(Querious::Otel::PromQL::VectorSelector)
+      ast = Colonnade::Otel::PromQL::Parser.parse(sel_str).as(Colonnade::Otel::PromQL::VectorSelector)
       expected = all.select do |entry|
         lbls = entry.cached_labels
         ok = ast.metric_name.empty? || lbls["__name__"]? == ast.metric_name
