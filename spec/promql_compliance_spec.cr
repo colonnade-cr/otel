@@ -1,7 +1,7 @@
 require "./spec_helper"
 
 private def call_promql_http(
-  handler : Querious::Otel::PromQL::HttpApiHandler,
+  handler : Colonnade::Otel::PromQL::HttpApiHandler,
   resource : String,
   tenant_id : String? = nil,
   method : String = "GET",
@@ -26,7 +26,7 @@ describe "PromQL & Grafana Prometheus Datasource Compliance" do
       with_checked_pool do |pool|
         base_ns = 1_700_000_000_000_000_000_i64
         points = [
-          Querious::Otel::OtelMetricPoint.new(
+          Colonnade::Otel::OtelMetricPoint.new(
             time_unix_nano: base_ns,
             service_name: "api",
             name: "alpha_requests_total",
@@ -35,7 +35,7 @@ describe "PromQL & Grafana Prometheus Datasource Compliance" do
             attributes_json: %({"service":"api"}),
             tenant_id: "acme",
           ),
-          Querious::Otel::OtelMetricPoint.new(
+          Colonnade::Otel::OtelMetricPoint.new(
             time_unix_nano: base_ns,
             service_name: "api",
             name: "beta_latency_seconds",
@@ -44,7 +44,7 @@ describe "PromQL & Grafana Prometheus Datasource Compliance" do
             attributes_json: %({"service":"api"}),
             tenant_id: "acme",
           ),
-          Querious::Otel::OtelMetricPoint.new(
+          Colonnade::Otel::OtelMetricPoint.new(
             time_unix_nano: base_ns,
             service_name: "worker",
             name: "gamma_queue_depth",
@@ -55,16 +55,16 @@ describe "PromQL & Grafana Prometheus Datasource Compliance" do
           ),
         ]
 
-        store = Querious::Otel::SeriesStore.new
+        store = Colonnade::Otel::SeriesStore.new
         points.each { |pt| store.record(pt) }
 
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-        batch = Querious::Otel::OtelBatchEncoder.encode_metrics(points, pool)
-        session.register_batches("otel_metrics", Querious::Otel::METRICS_SCHEMA, [batch])
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        batch = Colonnade::Otel::OtelBatchEncoder.encode_metrics(points, pool)
+        session.register_batches("otel_metrics", Colonnade::Otel::METRICS_SCHEMA, [batch])
 
         begin
-          engine = Querious::Otel::PromQL::Engine.new(session, series_store: store)
-          handler = Querious::Otel::PromQL::HttpApiHandler.new(engine)
+          engine = Colonnade::Otel::PromQL::Engine.new(session, series_store: store)
+          handler = Colonnade::Otel::PromQL::HttpApiHandler.new(engine)
 
           # All metrics for tenant acme
           status, json = call_promql_http(handler, "/api/v1/metadata", tenant_id: "acme")
@@ -120,19 +120,19 @@ describe "PromQL & Grafana Prometheus Datasource Compliance" do
         base_ns = 1_700_000_000_000_000_000_i64
         eval_t = base_ns.to_f64 / 1_000_000_000.0
         points = [
-          Querious::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "api", name: "cpu_usage", value: 80.0, attributes_json: %({"service":"api","instance":"a1"})),
-          Querious::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "api", name: "cpu_usage", value: 25.0, attributes_json: %({"service":"api","instance":"a2"})),
-          Querious::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "api", name: "cpu_usage", value: Float64::NAN, attributes_json: %({"service":"api","instance":"a_nan"})),
-          Querious::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "web", name: "cpu_usage", value: 60.0, attributes_json: %({"service":"web","instance":"w1"})),
-          Querious::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "web", name: "cpu_usage", value: 15.0, attributes_json: %({"service":"web","instance":"w2"})),
+          Colonnade::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "api", name: "cpu_usage", value: 80.0, attributes_json: %({"service":"api","instance":"a1"})),
+          Colonnade::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "api", name: "cpu_usage", value: 25.0, attributes_json: %({"service":"api","instance":"a2"})),
+          Colonnade::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "api", name: "cpu_usage", value: Float64::NAN, attributes_json: %({"service":"api","instance":"a_nan"})),
+          Colonnade::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "web", name: "cpu_usage", value: 60.0, attributes_json: %({"service":"web","instance":"w1"})),
+          Colonnade::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "web", name: "cpu_usage", value: 15.0, attributes_json: %({"service":"web","instance":"w2"})),
         ]
 
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-        batch = Querious::Otel::OtelBatchEncoder.encode_metrics(points, pool)
-        session.register_batches("otel_metrics", Querious::Otel::METRICS_SCHEMA, [batch])
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        batch = Colonnade::Otel::OtelBatchEncoder.encode_metrics(points, pool)
+        session.register_batches("otel_metrics", Colonnade::Otel::METRICS_SCHEMA, [batch])
 
         begin
-          engine = Querious::Otel::PromQL::Engine.new(session)
+          engine = Colonnade::Otel::PromQL::Engine.new(session)
 
           # Global topk(2, cpu_usage) -> 80 (a1), 60 (w1), preserving __name__ & instance labels
           top2 = engine.query_instant("topk(2, cpu_usage)", eval_t)
@@ -186,24 +186,24 @@ describe "PromQL & Grafana Prometheus Datasource Compliance" do
         eval_t = base_ns.to_f64 / 1_000_000_000.0
         points = [
           # req_count has (service, path)
-          Querious::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "api", name: "req_count", value: 100.0, attributes_json: %({"service":"api","path":"/users"})),
-          Querious::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "api", name: "req_count", value: 50.0, attributes_json: %({"service":"api","path":"/orders"})),
-          Querious::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "web", name: "req_count", value: 20.0, attributes_json: %({"service":"web","path":"/"})),
+          Colonnade::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "api", name: "req_count", value: 100.0, attributes_json: %({"service":"api","path":"/users"})),
+          Colonnade::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "api", name: "req_count", value: 50.0, attributes_json: %({"service":"api","path":"/orders"})),
+          Colonnade::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "web", name: "req_count", value: 20.0, attributes_json: %({"service":"web","path":"/"})),
           # svc_weight has (service, tier) - one per service
-          Querious::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "api", name: "svc_weight", value: 2.0, attributes_json: %({"service":"api","tier":"gold"})),
-          Querious::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "web", name: "svc_weight", value: 4.0, attributes_json: %({"service":"web","tier":"silver"})),
+          Colonnade::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "api", name: "svc_weight", value: 2.0, attributes_json: %({"service":"api","tier":"gold"})),
+          Colonnade::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "web", name: "svc_weight", value: 4.0, attributes_json: %({"service":"web","tier":"silver"})),
           # pair_a and pair_b for 1:1 on/ignoring
-          Querious::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "api", name: "pair_a", value: 10.0, attributes_json: %({"service":"api","role":"primary","env":"prod"})),
-          Querious::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "api", name: "pair_b", value: 3.0, attributes_json: %({"service":"api","role":"secondary","env":"prod"})),
-          Querious::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "db", name: "pair_b", value: 7.0, attributes_json: %({"service":"db","role":"secondary","env":"prod"})),
+          Colonnade::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "api", name: "pair_a", value: 10.0, attributes_json: %({"service":"api","role":"primary","env":"prod"})),
+          Colonnade::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "api", name: "pair_b", value: 3.0, attributes_json: %({"service":"api","role":"secondary","env":"prod"})),
+          Colonnade::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "db", name: "pair_b", value: 7.0, attributes_json: %({"service":"db","role":"secondary","env":"prod"})),
         ]
 
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-        batch = Querious::Otel::OtelBatchEncoder.encode_metrics(points, pool)
-        session.register_batches("otel_metrics", Querious::Otel::METRICS_SCHEMA, [batch])
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        batch = Colonnade::Otel::OtelBatchEncoder.encode_metrics(points, pool)
+        session.register_batches("otel_metrics", Colonnade::Otel::METRICS_SCHEMA, [batch])
 
         begin
-          engine = Querious::Otel::PromQL::Engine.new(session)
+          engine = Colonnade::Otel::PromQL::Engine.new(session)
 
           # 1. One-to-one with `on(service)`
           res_on = engine.query_instant("pair_a + on(service) pair_b", eval_t)
@@ -306,21 +306,21 @@ describe "PromQL & Grafana Prometheus Datasource Compliance" do
         base_ns = 1_700_000_000_000_000_000_i64
         eval_t = base_ns.to_f64 / 1_000_000_000.0
         points = [
-          Querious::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "api", name: "temp_c", value: -3.7, attributes_json: %({"zone":"a"})),
-          Querious::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "api", name: "temp_c", value: 0.0, attributes_json: %({"zone":"b"})),
-          Querious::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "api", name: "temp_c", value: 16.0, attributes_json: %({"zone":"c"})),
-          Querious::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "api", name: "single_val", value: 42.0, attributes_json: %({"service":"api"})),
+          Colonnade::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "api", name: "temp_c", value: -3.7, attributes_json: %({"zone":"a"})),
+          Colonnade::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "api", name: "temp_c", value: 0.0, attributes_json: %({"zone":"b"})),
+          Colonnade::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "api", name: "temp_c", value: 16.0, attributes_json: %({"zone":"c"})),
+          Colonnade::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "api", name: "single_val", value: 42.0, attributes_json: %({"service":"api"})),
           # Empty histogram buckets (total == 0 -> NaN)
-          Querious::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "api", name: "empty_hist_bucket", value: 0.0, attributes_json: %({"le":"0.5"})),
-          Querious::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "api", name: "empty_hist_bucket", value: 0.0, attributes_json: %({"le":"+Inf"})),
+          Colonnade::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "api", name: "empty_hist_bucket", value: 0.0, attributes_json: %({"le":"0.5"})),
+          Colonnade::Otel::OtelMetricPoint.new(time_unix_nano: base_ns, service_name: "api", name: "empty_hist_bucket", value: 0.0, attributes_json: %({"le":"+Inf"})),
         ]
 
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-        batch = Querious::Otel::OtelBatchEncoder.encode_metrics(points, pool)
-        session.register_batches("otel_metrics", Querious::Otel::METRICS_SCHEMA, [batch])
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        batch = Colonnade::Otel::OtelBatchEncoder.encode_metrics(points, pool)
+        session.register_batches("otel_metrics", Colonnade::Otel::METRICS_SCHEMA, [batch])
 
         begin
-          engine = Querious::Otel::PromQL::Engine.new(session)
+          engine = Colonnade::Otel::PromQL::Engine.new(session)
 
           # absent() on missing metric carries equality matchers (not __name__ or !=)
           abs_miss = engine.query_instant(%(absent(no_such_metric{env="prod", region="us-east", status!="500"})), eval_t)
@@ -397,24 +397,24 @@ describe "PromQL & Grafana Prometheus Datasource Compliance" do
         # Series `gauge_m`: linear 10, 20, 30, 40 at t = 0, 60, 120, 180s
         # Series `counter_m`: 10, 20, 20, 5, 15 at t = 0, 30, 60, 90, 120s (3 changes, 1 reset)
         points = [
-          Querious::Otel::OtelMetricPoint.new(time_unix_nano: (base_s + 0) * sec, service_name: "api", name: "gauge_m", value: 10.0),
-          Querious::Otel::OtelMetricPoint.new(time_unix_nano: (base_s + 60) * sec, service_name: "api", name: "gauge_m", value: 20.0),
-          Querious::Otel::OtelMetricPoint.new(time_unix_nano: (base_s + 120) * sec, service_name: "api", name: "gauge_m", value: 30.0),
-          Querious::Otel::OtelMetricPoint.new(time_unix_nano: (base_s + 180) * sec, service_name: "api", name: "gauge_m", value: 40.0),
+          Colonnade::Otel::OtelMetricPoint.new(time_unix_nano: (base_s + 0) * sec, service_name: "api", name: "gauge_m", value: 10.0),
+          Colonnade::Otel::OtelMetricPoint.new(time_unix_nano: (base_s + 60) * sec, service_name: "api", name: "gauge_m", value: 20.0),
+          Colonnade::Otel::OtelMetricPoint.new(time_unix_nano: (base_s + 120) * sec, service_name: "api", name: "gauge_m", value: 30.0),
+          Colonnade::Otel::OtelMetricPoint.new(time_unix_nano: (base_s + 180) * sec, service_name: "api", name: "gauge_m", value: 40.0),
 
-          Querious::Otel::OtelMetricPoint.new(time_unix_nano: (base_s + 0) * sec, service_name: "api", name: "counter_m", value: 10.0),
-          Querious::Otel::OtelMetricPoint.new(time_unix_nano: (base_s + 30) * sec, service_name: "api", name: "counter_m", value: 20.0),
-          Querious::Otel::OtelMetricPoint.new(time_unix_nano: (base_s + 60) * sec, service_name: "api", name: "counter_m", value: 20.0),
-          Querious::Otel::OtelMetricPoint.new(time_unix_nano: (base_s + 90) * sec, service_name: "api", name: "counter_m", value: 5.0),
-          Querious::Otel::OtelMetricPoint.new(time_unix_nano: (base_s + 120) * sec, service_name: "api", name: "counter_m", value: 15.0),
+          Colonnade::Otel::OtelMetricPoint.new(time_unix_nano: (base_s + 0) * sec, service_name: "api", name: "counter_m", value: 10.0),
+          Colonnade::Otel::OtelMetricPoint.new(time_unix_nano: (base_s + 30) * sec, service_name: "api", name: "counter_m", value: 20.0),
+          Colonnade::Otel::OtelMetricPoint.new(time_unix_nano: (base_s + 60) * sec, service_name: "api", name: "counter_m", value: 20.0),
+          Colonnade::Otel::OtelMetricPoint.new(time_unix_nano: (base_s + 90) * sec, service_name: "api", name: "counter_m", value: 5.0),
+          Colonnade::Otel::OtelMetricPoint.new(time_unix_nano: (base_s + 120) * sec, service_name: "api", name: "counter_m", value: 15.0),
         ]
 
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-        batch = Querious::Otel::OtelBatchEncoder.encode_metrics(points, pool)
-        session.register_batches("otel_metrics", Querious::Otel::METRICS_SCHEMA, [batch])
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        batch = Colonnade::Otel::OtelBatchEncoder.encode_metrics(points, pool)
+        session.register_batches("otel_metrics", Colonnade::Otel::METRICS_SCHEMA, [batch])
 
         begin
-          engine = Querious::Otel::PromQL::Engine.new(session)
+          engine = Colonnade::Otel::PromQL::Engine.new(session)
           eval_t = (base_s + 180).to_f64
 
           engine.query_instant("avg_over_time(gauge_m[3m])", eval_t)[0].value.should be_close(25.0, 1e-6)
@@ -470,7 +470,7 @@ describe "PromQL & Grafana Prometheus Datasource Compliance" do
           {150_i64, 240.0},
         ]
         points = samples.map do |(dt, val)|
-          Querious::Otel::OtelMetricPoint.new(
+          Colonnade::Otel::OtelMetricPoint.new(
             time_unix_nano: (base_s + dt) * sec,
             service_name: "api",
             name: "prom_http_requests_total",
@@ -480,12 +480,12 @@ describe "PromQL & Grafana Prometheus Datasource Compliance" do
           )
         end
 
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-        batch = Querious::Otel::OtelBatchEncoder.encode_metrics(points, pool)
-        session.register_batches("otel_metrics", Querious::Otel::METRICS_SCHEMA, [batch])
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        batch = Colonnade::Otel::OtelBatchEncoder.encode_metrics(points, pool)
+        session.register_batches("otel_metrics", Colonnade::Otel::METRICS_SCHEMA, [batch])
 
         begin
-          engine = Querious::Otel::PromQL::Engine.new(session)
+          engine = Colonnade::Otel::PromQL::Engine.new(session)
           eval_t = (base_s + 120).to_f64
 
           # 1. Instant vector selector with `offset 1m`
@@ -559,7 +559,7 @@ describe "PromQL & Grafana Prometheus Datasource Compliance" do
       with_checked_pool do |pool|
         base_s = 1_700_000_000_i64
         points = [
-          Querious::Otel::OtelMetricPoint.new(
+          Colonnade::Otel::OtelMetricPoint.new(
             time_unix_nano: base_s * 1_000_000_000_i64,
             service_name: "svc",
             name: "set_a",
@@ -567,7 +567,7 @@ describe "PromQL & Grafana Prometheus Datasource Compliance" do
             value: 80.0,
             attributes_json: %({"env":"prod"}),
           ),
-          Querious::Otel::OtelMetricPoint.new(
+          Colonnade::Otel::OtelMetricPoint.new(
             time_unix_nano: base_s * 1_000_000_000_i64,
             service_name: "svc",
             name: "set_a",
@@ -576,12 +576,12 @@ describe "PromQL & Grafana Prometheus Datasource Compliance" do
             attributes_json: %({"env":"staging"}),
           ),
         ]
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-        batch = Querious::Otel::OtelBatchEncoder.encode_metrics(points, pool)
-        session.register_batches("otel_metrics", Querious::Otel::METRICS_SCHEMA, [batch])
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        batch = Colonnade::Otel::OtelBatchEncoder.encode_metrics(points, pool)
+        session.register_batches("otel_metrics", Colonnade::Otel::METRICS_SCHEMA, [batch])
         begin
-          engine = Querious::Otel::PromQL::Engine.new(session)
-          http_api = Querious::Otel::PromQL::HttpApiHandler.new(engine)
+          engine = Colonnade::Otel::PromQL::Engine.new(session)
+          http_api = Colonnade::Otel::PromQL::HttpApiHandler.new(engine)
 
           status, parsed = call_promql_http(
             http_api,

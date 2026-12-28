@@ -1,7 +1,7 @@
 require "http/server"
 require "openssl"
 require "socket"
-require "querious-metrics"
+require "colonnade-metrics"
 require "./otlp_proto"
 require "./profiles"
 require "./compression"
@@ -10,7 +10,7 @@ require "./pipeline"
 require "./exporter"
 require "./promql"
 
-module Querious
+module Colonnade
   module Otel
     # Hardened OTLP/HTTP & Prometheus Remote-Write receiver built on Crystal stdlib `HTTP::Server`.
     #
@@ -29,8 +29,8 @@ module Querious
     # - Optional `Security::AuthProvider` + `QuotaEnforcer` + `UsageMeter` + `Pipeline`
     #
     # ```
-    # hub = Querious::Otel::OtelIngestHub.new
-    # receiver = Querious::Otel::OtlpHttpReceiver.new(hub, host: "127.0.0.1", port: 0)
+    # hub = Colonnade::Otel::OtelIngestHub.new
+    # receiver = Colonnade::Otel::OtlpHttpReceiver.new(hub, host: "127.0.0.1", port: 0)
     # port = receiver.start
     # puts "Listening on http://127.0.0.1:#{port}"
     # receiver.stop
@@ -327,7 +327,7 @@ module Querious
                 res.headers["Retry-After"] = ex.retry_after_seconds.to_s
                 write_rpc_error(res, HTTP::Status::TOO_MANY_REQUESTS, RpcStatus::CODE_RESOURCE_EXHAUSTED, ex.message || "Quota exceeded", is_json)
                 handled_error = true
-              rescue ex : JSON::ParseException | Querious::Error | ::Protobuf::Error | ::OTLP::Error
+              rescue ex : JSON::ParseException | Colonnade::Error | ::Protobuf::Error | ::OTLP::Error
                 write_rpc_error(res, HTTP::Status::BAD_REQUEST, RpcStatus::CODE_INVALID_ARGUMENT, "Invalid OTLP payload: #{ex.message}", is_json)
                 handled_error = true
               end
@@ -336,7 +336,7 @@ module Querious
         rescue ex : PayloadTooLargeError
           write_rpc_error(res, HTTP::Status::PAYLOAD_TOO_LARGE, RpcStatus::CODE_RESOURCE_EXHAUSTED, ex.message || "Payload too large", is_json)
           return
-        rescue ex : Querious::Error
+        rescue ex : Colonnade::Error
           write_rpc_error(res, HTTP::Status::BAD_REQUEST, RpcStatus::CODE_INVALID_ARGUMENT, ex.message || "Invalid Content-Encoding payload", is_json)
           return
         end
@@ -411,7 +411,7 @@ module Querious
           res.content_type = "text/plain"
           res.print(ex.message || "Quota exceeded")
           return
-        rescue ex : Querious::Error | ::Protobuf::Error | ::OTLP::Error
+        rescue ex : Colonnade::Error | ::Protobuf::Error | ::OTLP::Error
           res.status = HTTP::Status::BAD_REQUEST
           res.content_type = "text/plain"
           res.print("Invalid Remote-Write payload: #{ex.message}")

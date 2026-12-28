@@ -1,23 +1,23 @@
 require "json"
-require "querious-engine"
-require "querious-functions"
-require "querious-promql"
+require "colonnade-engine"
+require "colonnade-functions"
+require "colonnade-promql"
 require "./otlp_proto"
 require "./compression"
 require "./series_store"
 
-module Querious
+module Colonnade
   module Otel
-    # Re-export the standalone `Querious::PromQL` shard under `Querious::Otel::PromQL`
+    # Re-export the standalone `Colonnade::PromQL` shard under `Colonnade::Otel::PromQL`
     # for full backwards compatibility.
-    alias PromQL = ::Querious::PromQL
+    alias PromQL = ::Colonnade::PromQL
 
-    # Adapts `Querious::Otel::SeriesStore` to `Querious::PromQL::SeriesIndex` so
+    # Adapts `Colonnade::Otel::SeriesStore` to `Colonnade::PromQL::SeriesIndex` so
     # `PromQL::Engine` accelerates `label_names`, `label_values`, `series`, and
     # `series_id` pushdown via `SeriesStore`'s inverted postings without any
-    # reverse dependency from `querious-promql` on `querious-otel`.
+    # reverse dependency from `colonnade-promql` on `colonnade-otel`.
     class SeriesStore
-      include ::Querious::PromQL::SeriesIndex
+      include ::Colonnade::PromQL::SeriesIndex
 
       # Returns sorted distinct label names indexed for `tenant_id` (or across all
       # tenants when `nil`) for PromQL metadata queries.
@@ -39,7 +39,7 @@ module Querious
       # Evaluates PromQL `matchers` against the inverted postings index and returns
       # matching `{series_id, labels}` pairs.
       def promql_match_series(
-        matchers : Array(::Querious::PromQL::Matcher),
+        matchers : Array(::Colonnade::PromQL::Matcher),
         tenant_id : String? = nil,
       ) : Array({UInt64, Hash(String, String)})
         store_matchers = Array(LabelMatcher).new(matchers.size)
@@ -83,18 +83,18 @@ module Querious
     # `TimeSeries` and `MetricMetadata` directly into canonical `OtelMetricPoint`s.
     #
     # ```
-    # ts = Querious::Otel::RemoteWriteCodec::PromTimeSeries.new(
+    # ts = Colonnade::Otel::RemoteWriteCodec::PromTimeSeries.new(
     #   labels: {"__name__" => "http_requests_total", "service" => "api"},
-    #   samples: [Querious::Otel::RemoteWriteCodec::PromSample.new(42.0, 1_700_000_000_000_i64)],
+    #   samples: [Colonnade::Otel::RemoteWriteCodec::PromSample.new(42.0, 1_700_000_000_000_i64)],
     # )
-    # wire = Querious::Otel::RemoteWriteCodec.encode([ts])
-    # points = Querious::Otel::RemoteWriteCodec.decode(wire, tenant_id: "acme")
+    # wire = Colonnade::Otel::RemoteWriteCodec.encode([ts])
+    # points = Colonnade::Otel::RemoteWriteCodec.decode(wire, tenant_id: "acme")
     # ```
     module RemoteWriteCodec
       extend self
 
-      # Metric family metadata descriptor re-exported from `Querious::PromQL::MetricMeta`.
-      alias MetricMeta = ::Querious::PromQL::MetricMeta
+      # Metric family metadata descriptor re-exported from `Colonnade::PromQL::MetricMeta`.
+      alias MetricMeta = ::Colonnade::PromQL::MetricMeta
 
       # Single numeric sample (`value`, `timestamp_ms`) within a Prometheus Remote-Write `TimeSeries`.
       struct PromSample

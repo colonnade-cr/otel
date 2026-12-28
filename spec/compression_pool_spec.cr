@@ -1,9 +1,9 @@
 require "./spec_helper"
 
-describe "Querious::Otel Pooled Scratch Buffers & Zero-GC Compression" do
-  describe Querious::Otel::ScratchBufferPool do
+describe "Colonnade::Otel Pooled Scratch Buffers & Zero-GC Compression" do
+  describe Colonnade::Otel::ScratchBufferPool do
     it "checks out, reuses, caps pooled count, and evicts oversized buffers" do
-      pool = Querious::Otel::ScratchBufferPool.new(max_pooled: 3, max_retained_bytes: 32_768)
+      pool = Colonnade::Otel::ScratchBufferPool.new(max_pooled: 3, max_retained_bytes: 32_768)
       begin
         pool.pooled_count.should eq(0)
 
@@ -29,7 +29,7 @@ describe "Querious::Otel Pooled Scratch Buffers & Zero-GC Compression" do
         pool.pooled_count.should eq(1)
 
         # Respects max_pooled cap when returning more buffers than cap
-        checked_out = Array(Querious::Otel::NativeByteBuffer).new(5) { pool.checkout(128) }
+        checked_out = Array(Colonnade::Otel::NativeByteBuffer).new(5) { pool.checkout(128) }
         pool.pooled_count.should eq(0)
         checked_out.each { |b| pool.checkin(b) }
         pool.pooled_count.should eq(3)
@@ -40,7 +40,7 @@ describe "Querious::Otel Pooled Scratch Buffers & Zero-GC Compression" do
     end
 
     it "always returns buffers to the pool even when the block raises" do
-      pool = Querious::Otel::ScratchBufferPool.new(max_pooled: 4, max_retained_bytes: 65_536)
+      pool = Colonnade::Otel::ScratchBufferPool.new(max_pooled: 4, max_retained_bytes: 65_536)
       begin
         expect_raises(Exception, "boom") do
           pool.with_buffer(512) do |buf|
@@ -59,53 +59,53 @@ describe "Querious::Otel Pooled Scratch Buffers & Zero-GC Compression" do
     end
   end
 
-  describe Querious::Otel::Compression do
+  describe Colonnade::Otel::Compression do
     it "supports with_decompressed for identity, gzip, zstd, and snappy with anti-zip-bomb limits" do
       payload = ("otel-span-payload-" * 2000).to_slice
-      gz = Querious::Otel::Compression.compress_gzip(payload)
-      zs = Querious::Otel::Compression.compress_zstd(payload)
-      sn = Querious::Otel::Compression.compress_snappy(payload)
+      gz = Colonnade::Otel::Compression.compress_gzip(payload)
+      zs = Colonnade::Otel::Compression.compress_zstd(payload)
+      sn = Colonnade::Otel::Compression.compress_snappy(payload)
 
       # Identity & nil encodings yield original bytes directly without copying
-      Querious::Otel::Compression.with_decompressed(payload, nil) do |out_bytes|
+      Colonnade::Otel::Compression.with_decompressed(payload, nil) do |out_bytes|
         out_bytes.should eq(payload)
         out_bytes.to_unsafe.should eq(payload.to_unsafe)
       end
-      Querious::Otel::Compression.with_decompressed(payload, "identity") do |out_bytes|
+      Colonnade::Otel::Compression.with_decompressed(payload, "identity") do |out_bytes|
         out_bytes.should eq(payload)
       end
 
       # gzip, zstd, snappy round-trip cleanly via with_decompressed
-      Querious::Otel::Compression.with_decompressed(gz, "gzip") do |out_bytes|
+      Colonnade::Otel::Compression.with_decompressed(gz, "gzip") do |out_bytes|
         out_bytes.should eq(payload)
       end
-      Querious::Otel::Compression.with_decompressed(zs, "zstd") do |out_bytes|
+      Colonnade::Otel::Compression.with_decompressed(zs, "zstd") do |out_bytes|
         out_bytes.should eq(payload)
       end
-      Querious::Otel::Compression.with_decompressed(sn, "snappy") do |out_bytes|
+      Colonnade::Otel::Compression.with_decompressed(sn, "snappy") do |out_bytes|
         out_bytes.should eq(payload)
       end
 
       # Backwards-compatible decompress API
-      Querious::Otel::Compression.decompress(gz, "gzip").should eq(payload)
-      Querious::Otel::Compression.decompress(zs, "zstd").should eq(payload)
-      Querious::Otel::Compression.decompress(sn, "snappy").should eq(payload)
+      Colonnade::Otel::Compression.decompress(gz, "gzip").should eq(payload)
+      Colonnade::Otel::Compression.decompress(zs, "zstd").should eq(payload)
+      Colonnade::Otel::Compression.decompress(sn, "snappy").should eq(payload)
 
       # Anti-zip-bomb bounds are enforced on with_decompressed for all encodings
-      expect_raises(Querious::Otel::PayloadTooLargeError) do
-        Querious::Otel::Compression.with_decompressed(gz, "gzip", max_bytes: 1024_i64) { |_| }
+      expect_raises(Colonnade::Otel::PayloadTooLargeError) do
+        Colonnade::Otel::Compression.with_decompressed(gz, "gzip", max_bytes: 1024_i64) { |_| }
       end
-      expect_raises(Querious::Otel::PayloadTooLargeError) do
-        Querious::Otel::Compression.with_decompressed(zs, "zstd", max_bytes: 1024_i64) { |_| }
+      expect_raises(Colonnade::Otel::PayloadTooLargeError) do
+        Colonnade::Otel::Compression.with_decompressed(zs, "zstd", max_bytes: 1024_i64) { |_| }
       end
-      expect_raises(Querious::Otel::PayloadTooLargeError) do
-        Querious::Otel::Compression.with_decompressed(sn, "snappy", max_bytes: 1024_i64) { |_| }
+      expect_raises(Colonnade::Otel::PayloadTooLargeError) do
+        Colonnade::Otel::Compression.with_decompressed(sn, "snappy", max_bytes: 1024_i64) { |_| }
       end
 
       # Reused buffers remain clean after errors and produce zero data corruption
       small = "small-check".to_slice
-      small_gz = Querious::Otel::Compression.compress_gzip(small)
-      Querious::Otel::Compression.with_decompressed(small_gz, "gzip") do |out_bytes|
+      small_gz = Colonnade::Otel::Compression.compress_gzip(small)
+      Colonnade::Otel::Compression.with_decompressed(small_gz, "gzip") do |out_bytes|
         out_bytes.should eq(small)
       end
     end
@@ -117,8 +117,8 @@ describe "Querious::Otel Pooled Scratch Buffers & Zero-GC Compression" do
 
       trace_payloads = Array(Tuple(String, Bytes, Bytes, String)).new(fiber_count) do |f|
         svc = "svc-fiber-#{f}"
-        spans = Array(Querious::Otel::OtelSpan).new(20) do |i|
-          Querious::Otel::OtelSpan.new(
+        spans = Array(Colonnade::Otel::OtelSpan).new(20) do |i|
+          Colonnade::Otel::OtelSpan.new(
             start_time_unix_nano: 1_700_000_000_000_000_000_i64 + (f * 1000 + i).to_i64,
             end_time_unix_nano: 1_700_000_000_001_000_000_i64 + (f * 1000 + i).to_i64,
             service_name: svc,
@@ -127,20 +127,20 @@ describe "Querious::Otel Pooled Scratch Buffers & Zero-GC Compression" do
             name: "op-#{f}-#{i}",
             status_code: 1,
             attributes_json: %({"fiber":#{f},"idx":#{i}}),
-            events: [Querious::Otel::OtelSpanEvent.new(100_i64, "ev-#{f}", %({"k":"v-#{f}"}))],
-            links: [Querious::Otel::OtelSpanLink.new("%032x" % (f + 999), "%016x" % (i + 1), "", %({"lk":#{f}}))],
+            events: [Colonnade::Otel::OtelSpanEvent.new(100_i64, "ev-#{f}", %({"k":"v-#{f}"}))],
+            links: [Colonnade::Otel::OtelSpanLink.new("%032x" % (f + 999), "%016x" % (i + 1), "", %({"lk":#{f}}))],
           )
         end
-        raw = Querious::Otel::OtlpProto.encode_traces(spans)
+        raw = Colonnade::Otel::OtlpProto.encode_traces(spans)
         enc = case f % 3
               when 0 then "gzip"
               when 1 then "zstd"
               else        "snappy"
               end
         comp = case enc
-               when "gzip" then Querious::Otel::Compression.compress_gzip(raw)
-               when "zstd" then Querious::Otel::Compression.compress_zstd(raw)
-               else             Querious::Otel::Compression.compress_snappy(raw)
+               when "gzip" then Colonnade::Otel::Compression.compress_gzip(raw)
+               when "zstd" then Colonnade::Otel::Compression.compress_zstd(raw)
+               else             Colonnade::Otel::Compression.compress_snappy(raw)
                end
         {svc, raw, comp, enc}
       end
@@ -153,11 +153,11 @@ describe "Querious::Otel Pooled Scratch Buffers & Zero-GC Compression" do
           err : Exception? = nil
           begin
             iters_per_fiber.times do |iter|
-              Querious::Otel::Compression.with_decompressed(compressed, enc) do |dec|
+              Colonnade::Otel::Compression.with_decompressed(compressed, enc) do |dec|
                 if dec != expected_raw
                   raise "Corrupted decompressed payload in fiber #{f} iter #{iter}: expected #{expected_raw.size} bytes, got #{dec.size}"
                 end
-                spans = Querious::Otel::OtlpProto.decode_traces(dec, tenant_id: "t-#{f}")
+                spans = Colonnade::Otel::OtlpProto.decode_traces(dec, tenant_id: "t-#{f}")
                 if spans.size != 20
                   raise "Expected 20 spans in fiber #{f}, got #{spans.size}"
                 end
@@ -190,13 +190,13 @@ describe "Querious::Otel Pooled Scratch Buffers & Zero-GC Compression" do
       end
 
       # Pool should have retained buffers for reuse (bounded by MAX_POOLED)
-      Querious::Otel::Compression.buffer_pool.pooled_count.should be > 0
-      Querious::Otel::Compression.buffer_pool.pooled_count.should be <= Querious::Otel::ScratchBufferPool::DEFAULT_MAX_POOLED
+      Colonnade::Otel::Compression.buffer_pool.pooled_count.should be > 0
+      Colonnade::Otel::Compression.buffer_pool.pooled_count.should be <= Colonnade::Otel::ScratchBufferPool::DEFAULT_MAX_POOLED
     end
 
     it "round-trips OTLP logs and metrics concurrently across reused DecodeScratch buffers" do
-      logs = Array(Querious::Otel::OtelLogRecord).new(15) do |i|
-        Querious::Otel::OtelLogRecord.new(
+      logs = Array(Colonnade::Otel::OtelLogRecord).new(15) do |i|
+        Colonnade::Otel::OtelLogRecord.new(
           time_unix_nano: 1_700_000_000_000_000_000_i64 + i,
           severity_number: 9,
           severity_text: "INFO",
@@ -207,10 +207,10 @@ describe "Querious::Otel Pooled Scratch Buffers & Zero-GC Compression" do
           attributes_json: %({"idx":#{i},"kind":"test"}),
         )
       end
-      logs_wire = Querious::Otel::OtlpProto.encode_logs(logs)
+      logs_wire = Colonnade::Otel::OtlpProto.encode_logs(logs)
 
-      metrics = Array(Querious::Otel::OtelMetricPoint).new(15) do |i|
-        Querious::Otel::OtelMetricPoint.new(
+      metrics = Array(Colonnade::Otel::OtelMetricPoint).new(15) do |i|
+        Colonnade::Otel::OtelMetricPoint.new(
           time_unix_nano: 1_700_000_000_000_000_000_i64 + i,
           service_name: "metric-svc",
           name: "http.requests",
@@ -220,7 +220,7 @@ describe "Querious::Otel Pooled Scratch Buffers & Zero-GC Compression" do
           attributes_json: %({"route":"/v1/#{i}"}),
         )
       end
-      metrics_wire = Querious::Otel::OtlpProto.encode_metrics(metrics)
+      metrics_wire = Colonnade::Otel::OtlpProto.encode_metrics(metrics)
 
       done = Channel(Exception?).new(8)
       8.times do |f|
@@ -229,11 +229,11 @@ describe "Querious::Otel Pooled Scratch Buffers & Zero-GC Compression" do
           begin
             20.times do
               if f.even?
-                dec = Querious::Otel::OtlpProto.decode_logs(logs_wire, tenant_id: "t-#{f}")
+                dec = Colonnade::Otel::OtlpProto.decode_logs(logs_wire, tenant_id: "t-#{f}")
                 raise "Bad log count" unless dec.size == 15
                 raise "Bad log body" unless dec[7].body == "hello log 7" && dec[7].service_name == "log-svc"
               else
-                dec = Querious::Otel::OtlpProto.decode_metrics(metrics_wire, tenant_id: "t-#{f}")
+                dec = Colonnade::Otel::OtlpProto.decode_metrics(metrics_wire, tenant_id: "t-#{f}")
                 raise "Bad metric count" unless dec.size == 15
                 raise "Bad metric value" unless dec[7].value == 10.5 && dec[7].service_name == "metric-svc"
               end

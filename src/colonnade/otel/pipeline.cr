@@ -2,12 +2,12 @@ require "digest/sha256"
 require "json"
 require "set"
 require "sync"
-require "querious-metrics"
+require "colonnade-metrics"
 require "./otlp_proto"
 require "./profiles"
 require "./series_store"
 
-module Querious
+module Colonnade
   module Otel
     # Configuration for the pre-storage PII Redaction / Scrubbing Processor.
     struct PiiRedactionConfig
@@ -53,7 +53,7 @@ module Querious
     # attributes, resource attributes, and log bodies prior to storage.
     #
     # ```
-    # redactor = Querious::Otel::PiiRedactor.new
+    # redactor = Colonnade::Otel::PiiRedactor.new
     # clean = redactor.redact_string("contact alice@example.com")
     # # => "contact [REDACTED]"
     # ```
@@ -316,10 +316,10 @@ module Querious
     # - O(1) FIFO `Deque` expiry queue ordered by insertion/expiry timestamp
     #
     # ```
-    # sampler = Querious::Otel::TailSampler.new(
-    #   Querious::Otel::TailSamplerConfig.new(keep_errors: true, sample_rate: 0.1)
+    # sampler = Colonnade::Otel::TailSampler.new(
+    #   Colonnade::Otel::TailSamplerConfig.new(keep_errors: true, sample_rate: 0.1)
     # )
-    # sampler.add_spans([Querious::Otel::OtelSpan.new(trace_id: "abcd", status_code: 2)])
+    # sampler.add_spans([Colonnade::Otel::OtelSpan.new(trace_id: "abcd", status_code: 2)])
     # kept = sampler.flush_all
     # ```
     class TailSampler
@@ -576,14 +576,14 @@ module Querious
     # and forwarding into an `OtelIngestHub`.
     #
     # ```
-    # hub = Querious::Otel::OtelIngestHub.new
-    # pipeline = Querious::Otel::Pipeline.new(
+    # hub = Colonnade::Otel::OtelIngestHub.new
+    # pipeline = Colonnade::Otel::Pipeline.new(
     #   hub,
-    #   redactor: Querious::Otel::PiiRedactor.new,
-    #   tail_sampler: Querious::Otel::TailSampler.new,
-    #   series_store: Querious::Otel::SeriesStore.new,
+    #   redactor: Colonnade::Otel::PiiRedactor.new,
+    #   tail_sampler: Colonnade::Otel::TailSampler.new,
+    #   series_store: Colonnade::Otel::SeriesStore.new,
     # )
-    # result = pipeline.process_logs([Querious::Otel::OtelLogRecord.new(body: "user@example.com")])
+    # result = pipeline.process_logs([Colonnade::Otel::OtelLogRecord.new(body: "user@example.com")])
     # hub.close
     # ```
     class Pipeline

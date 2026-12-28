@@ -1,11 +1,11 @@
-require "querious-engine"
+require "colonnade-engine"
 require "./otlp_proto"
 require "./profiles"
 require "./series_store"
 
-module Querious
+module Colonnade
   module Otel
-    # Standard Querious columnar schema for OpenTelemetry logs (`otel_logs`).
+    # Standard Colonnade columnar schema for OpenTelemetry logs (`otel_logs`).
     LOGS_SCHEMA = Arrow::Schema.new([
       Arrow::Field.new("time_unix_nano", Arrow::DataType.int64, nullable: false),
       Arrow::Field.new("severity_number", Arrow::DataType.int32, nullable: false),
@@ -17,7 +17,7 @@ module Querious
       Arrow::Field.new("attributes_json", Arrow::DataType.utf8_view, nullable: false),
     ])
 
-    # Standard Querious columnar schema for OpenTelemetry metrics (`otel_metrics`).
+    # Standard Colonnade columnar schema for OpenTelemetry metrics (`otel_metrics`).
     METRICS_SCHEMA = Arrow::Schema.new([
       Arrow::Field.new("time_unix_nano", Arrow::DataType.int64, nullable: false),
       Arrow::Field.new("service_name", Arrow::DataType.utf8_view, nullable: false),
@@ -28,7 +28,7 @@ module Querious
       Arrow::Field.new("attributes_json", Arrow::DataType.utf8_view, nullable: false),
     ])
 
-    # Standard Querious columnar schema for OpenTelemetry traces (`otel_traces`).
+    # Standard Colonnade columnar schema for OpenTelemetry traces (`otel_traces`).
     TRACES_SCHEMA = Arrow::Schema.new([
       Arrow::Field.new("start_time_unix_nano", Arrow::DataType.int64, nullable: false),
       Arrow::Field.new("end_time_unix_nano", Arrow::DataType.int64, nullable: false),
@@ -42,7 +42,7 @@ module Querious
       Arrow::Field.new("attributes_json", Arrow::DataType.utf8_view, nullable: false),
     ])
 
-    # Standard Querious columnar schema for OpenTelemetry / pprof profiles (`otel_profiles`).
+    # Standard Colonnade columnar schema for OpenTelemetry / pprof profiles (`otel_profiles`).
     PROFILES_SCHEMA = Arrow::Schema.new([
       Arrow::Field.new("time_unix_nano", Arrow::DataType.int64, nullable: false),
       Arrow::Field.new("duration_nano", Arrow::DataType.int64, nullable: false),
@@ -58,13 +58,13 @@ module Querious
       Arrow::Field.new("tenant_id", Arrow::DataType.utf8_view, nullable: false),
     ])
 
-    # Encodes canonical OpenTelemetry records into off-GC Querious `RecordBatch`es
+    # Encodes canonical OpenTelemetry records into off-GC Colonnade `RecordBatch`es
     # with exception-safe column cleanup so no off-GC buffers can leak.
     #
     # ```
     # pool = Arrow::MemoryPool.new
-    # batch = Querious::Otel::OtelBatchEncoder.encode_logs(
-    #   [Querious::Otel::OtelLogRecord.new(service_name: "api", body: "started")],
+    # batch = Colonnade::Otel::OtelBatchEncoder.encode_logs(
+    #   [Colonnade::Otel::OtelLogRecord.new(service_name: "api", body: "started")],
     #   pool: pool,
     # )
     # batch.release
@@ -471,14 +471,14 @@ module Querious
     end
 
     # Manages bounded streaming channels for `otel_logs`, `otel_metrics`,
-    # `otel_traces`, and `otel_profiles`, registers tables on any `Querious::Session`,
+    # `otel_traces`, and `otel_profiles`, registers tables on any `Colonnade::Session`,
     # and guarantees deterministic off-GC `RecordBatch` release on shutdown.
     #
     # ```
-    # hub = Querious::Otel::OtelIngestHub.new
-    # session = Querious::Session.new
+    # hub = Colonnade::Otel::OtelIngestHub.new
+    # session = Colonnade::Session.new
     # hub.register_tables(session)
-    # hub.push_logs([Querious::Otel::OtelLogRecord.new(service_name: "api", body: "ok")])
+    # hub.push_logs([Colonnade::Otel::OtelLogRecord.new(service_name: "api", body: "ok")])
     # hub.finish
     # batches = session.collect(session.sql("SELECT service_name, body FROM otel_logs"))
     # batches.each(&.release)

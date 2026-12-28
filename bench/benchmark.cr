@@ -1,5 +1,5 @@
 require "json"
-require "../src/querious-otel"
+require "../src/colonnade-otel"
 
 private struct BenchResult
   include JSON::Serializable
@@ -104,10 +104,10 @@ base_ns = 1_700_000_000_000_000_000_i64
 services = ["api-gateway", "checkout-svc", "payment-svc", "auth-svc", "inventory-svc", "search-svc", "billing-svc", "notify-svc"]
 ops = ["GET /v1/orders", "POST /v1/checkout", "RPC ChargeCard", "SELECT users", "REDIS GET session", "POST /v1/auth"]
 
-spans = Array(Querious::Otel::OtelSpan).new(10_000) do |i|
+spans = Array(Colonnade::Otel::OtelSpan).new(10_000) do |i|
   st = base_ns + i.to_i64 * 100_000_i64
   dur = ((i % 200) + 1).to_i64 * 250_000_i64
-  Querious::Otel::OtelSpan.new(
+  Colonnade::Otel::OtelSpan.new(
     start_time_unix_nano: st,
     end_time_unix_nano: st + dur,
     service_name: services[i % services.size],
@@ -119,11 +119,11 @@ spans = Array(Querious::Otel::OtelSpan).new(10_000) do |i|
     attributes_json: %({"http.method":"POST","http.status_code":#{(i % 20 == 0) ? 500 : 200},"region":"us-east-1"}),
   )
 end
-trace_wire = Querious::Otel::OtlpProto.encode_traces(spans)
+trace_wire = Colonnade::Otel::OtlpProto.encode_traces(spans)
 
 results << run_bench("otlp_trace_decode_10k_spans", 10_000_i64, "spans/s", warmup: 2, iterations: 10) do
-  decoded = Querious::Otel::OtlpProto.decode_traces(trace_wire)
-  batch = Querious::Otel::OtelBatchEncoder.encode_traces(decoded, pool)
+  decoded = Colonnade::Otel::OtlpProto.decode_traces(trace_wire)
+  batch = Colonnade::Otel::OtelBatchEncoder.encode_traces(decoded, pool)
   begin
     sink &+= batch.row_count
   ensure
@@ -132,7 +132,7 @@ results << run_bench("otlp_trace_decode_10k_spans", 10_000_i64, "spans/s", warmu
 end
 
 # 2. SeriesStore label matching (=~ regex + = filter) over 50k series
-series_store = Querious::Otel::SeriesStore.new(max_series_per_tenant: 60_000_i64)
+series_store = Colonnade::Otel::SeriesStore.new(max_series_per_tenant: 60_000_i64)
 envs = ["prod", "staging", "dev", "canary"]
 regions = ["us-east-1", "us-west-2", "eu-west-1", "ap-south-1"]
 50_000.times do |i|
@@ -141,7 +141,7 @@ regions = ["us-east-1", "us-west-2", "eu-west-1", "ap-south-1"]
   env = envs[i % envs.size]
   region = regions[i % regions.size]
   attrs = %({"env":"#{env}","host":"#{host}","region":"#{region}","pod":"pod-#{i}"})
-  pt = Querious::Otel::OtelMetricPoint.new(
+  pt = Colonnade::Otel::OtelMetricPoint.new(
     time_unix_nano: base_ns + i.to_i64,
     service_name: svc,
     name: "http_requests_total",
@@ -155,8 +155,8 @@ regions = ["us-east-1", "us-west-2", "eu-west-1", "ap-south-1"]
   series_store.record(pt)
 end
 
-match_session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-match_engine = Querious::Otel::PromQL::Engine.new(match_session, series_store: series_store)
+match_session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+match_engine = Colonnade::Otel::PromQL::Engine.new(match_session, series_store: series_store)
 selectors = [%{http_requests_total{env="prod",host=~"host-0[1-5]",region=~"us-.*"}}]
 
 results << run_bench("series_store_match_50k", 50_000_i64, "series/s", warmup: 2, iterations: 15) do
@@ -166,9 +166,9 @@ end
 
 # 3. PromQL query_range rate over 1h across 10k datapoints (50 series x 200 timestamps)
 # Range: [base_sec + 300, base_sec + 3900] (1h) with 5m lookback covered by [base_sec, base_sec + 3900]
-prom_store = Querious::Otel::SeriesStore.new(max_series_per_tenant: 1_000_i64)
+prom_store = Colonnade::Otel::SeriesStore.new(max_series_per_tenant: 1_000_i64)
 prom_services = ["api", "checkout", "payments", "auth", "search"]
-prom_points = Array(Querious::Otel::OtelMetricPoint).new(10_000)
+prom_points = Array(Colonnade::Otel::OtelMetricPoint).new(10_000)
 
 50.times do |s_idx|
   svc = prom_services[s_idx % prom_services.size]
@@ -176,7 +176,7 @@ prom_points = Array(Querious::Otel::OtelMetricPoint).new(10_000)
   attrs = %({"service":"#{svc}","instance":"#{inst}","env":"prod"})
   200.times do |t_idx|
     ts_ns = base_ns + t_idx.to_i64 * 20_000_000_000_i64 # every 20s -> 4000s (~66.6m)
-    pt = Querious::Otel::OtelMetricPoint.new(
+    pt = Colonnade::Otel::OtelMetricPoint.new(
       time_unix_nano: ts_ns,
       service_name: svc,
       name: "http_requests_total",
@@ -191,11 +191,11 @@ prom_points = Array(Querious::Otel::OtelMetricPoint).new(10_000)
   end
 end
 
-prom_session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-prom_batch = Querious::Otel::OtelBatchEncoder.encode_metrics(prom_points, pool)
-prom_tbl = prom_session.register_batches("otel_metrics", Querious::Otel::METRICS_SCHEMA, [prom_batch])
+prom_session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+prom_batch = Colonnade::Otel::OtelBatchEncoder.encode_metrics(prom_points, pool)
+prom_tbl = prom_session.register_batches("otel_metrics", Colonnade::Otel::METRICS_SCHEMA, [prom_batch])
 begin
-  prom_engine = Querious::Otel::PromQL::Engine.new(prom_session, series_store: prom_store)
+  prom_engine = Colonnade::Otel::PromQL::Engine.new(prom_session, series_store: prom_store)
   start_sec = (base_ns // 1_000_000_000_i64 + 300_i64).to_f64
   end_sec = start_sec + 3600.0
   promql = "sum by (service) (rate(http_requests_total[5m]))"
@@ -209,4 +209,4 @@ ensure
 end
 
 raise "unreachable" if sink == -1_i64
-print_report(BenchReport.new("querious-otel", results), json_mode)
+print_report(BenchReport.new("colonnade-otel", results), json_mode)

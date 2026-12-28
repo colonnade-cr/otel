@@ -1,9 +1,9 @@
 require "./spec_helper"
 
-describe "OpenTelemetry 4-Signal Conformance (querious-otel)" do
+describe "OpenTelemetry 4-Signal Conformance (colonnade-otel)" do
   describe "Traces full spec & SemConv" do
     it "round-trips status_message, trace_state, flags, kind, events, links (+flags), schema_url, dropped counts, and SemConv attributes" do
-      span = Querious::Otel::OtelSpan.new(
+      span = Colonnade::Otel::OtelSpan.new(
         start_time_unix_nano: 1_700_000_000_000_000_000_i64,
         end_time_unix_nano: 1_700_000_000_250_000_000_i64,
         service_name: "llm-gateway",
@@ -29,14 +29,14 @@ describe "OpenTelemetry 4-Signal Conformance (querious-otel)" do
           "container.id"   => "ctr-abc",
           "process.pid"    => 4242,
         }.to_json,
-        scope_name: "querious.ai",
+        scope_name: "colonnade.ai",
         scope_version: "1.2.3",
         schema_url: "https://opentelemetry.io/schemas/1.28.0",
         dropped_attributes_count: 2_u32,
         dropped_events_count: 1_u32,
         dropped_links_count: 3_u32,
         events: [
-          Querious::Otel::OtelSpanEvent.new(
+          Colonnade::Otel::OtelSpanEvent.new(
             time_unix_nano: 1_700_000_000_100_000_000_i64,
             name: "exception",
             attributes_json: %({"exception.type":"RateLimitError"}),
@@ -44,7 +44,7 @@ describe "OpenTelemetry 4-Signal Conformance (querious-otel)" do
           ),
         ],
         links: [
-          Querious::Otel::OtelSpanLink.new(
+          Colonnade::Otel::OtelSpanLink.new(
             trace_id: "ffeeddccbbaa99887766554433221100",
             span_id: "9988776655443322",
             trace_state: "linked=1",
@@ -55,8 +55,8 @@ describe "OpenTelemetry 4-Signal Conformance (querious-otel)" do
         ],
       )
 
-      wire = Querious::Otel::OtlpProto.encode_traces([span])
-      decoded = Querious::Otel::OtlpProto.decode_traces(wire, tenant_id: "acme")
+      wire = Colonnade::Otel::OtlpProto.encode_traces([span])
+      decoded = Colonnade::Otel::OtlpProto.decode_traces(wire, tenant_id: "acme")
       decoded.size.should eq(1)
       d = decoded[0]
 
@@ -67,7 +67,7 @@ describe "OpenTelemetry 4-Signal Conformance (querious-otel)" do
       d.flags.should eq(0x101_u32)
       d.kind.should eq(3)
       d.schema_url.should eq("https://opentelemetry.io/schemas/1.28.0")
-      d.scope_name.should eq("querious.ai")
+      d.scope_name.should eq("colonnade.ai")
       d.scope_version.should eq("1.2.3")
       d.dropped_attributes_count.should eq(2_u32)
       d.dropped_events_count.should eq(1_u32)
@@ -95,7 +95,7 @@ describe "OpenTelemetry 4-Signal Conformance (querious-otel)" do
 
   describe "Metrics full spec: ZigZag ExponentialHistogram, Histogram, Summary, Exemplars, Series Identity" do
     it "round-trips ExponentialHistogram with negative ZigZag sint32 scale & offsets, zero_threshold, min/max, exemplars, and metadata" do
-      ex = Querious::Otel::OtelExemplar.new(
+      ex = Colonnade::Otel::OtelExemplar.new(
         time_unix_nano: 1_700_000_000_500_000_000_i64,
         value: 0.42,
         trace_id: "0102030405060708090a0b0c0d0e0f10",
@@ -103,7 +103,7 @@ describe "OpenTelemetry 4-Signal Conformance (querious-otel)" do
         filtered_attributes_json: %({"http.route":"/pay"}),
       )
 
-      exp_pt = Querious::Otel::OtelMetricPoint.new(
+      exp_pt = Colonnade::Otel::OtelMetricPoint.new(
         time_unix_nano: 1_700_000_001_000_000_000_i64,
         start_time_unix_nano: 1_700_000_000_000_000_000_i64,
         service_name: "checkout",
@@ -112,7 +112,7 @@ describe "OpenTelemetry 4-Signal Conformance (querious-otel)" do
         unit: "s",
         description: "HTTP latency",
         metadata_json: %({"owner":"payments-team"}),
-        aggregation_temporality: Querious::Otel::OtlpProto::AGGREGATION_TEMPORALITY_DELTA,
+        aggregation_temporality: Colonnade::Otel::OtlpProto::AGGREGATION_TEMPORALITY_DELTA,
         flags: 1_u32,
         count: 15_u64,
         sum: 4.75,
@@ -130,7 +130,7 @@ describe "OpenTelemetry 4-Signal Conformance (querious-otel)" do
         resource_attributes_json: %({"service.name":"checkout","k8s.pod.name":"checkout-pod-1"}),
       )
 
-      sum_pt = Querious::Otel::OtelMetricPoint.new(
+      sum_pt = Colonnade::Otel::OtelMetricPoint.new(
         time_unix_nano: 1_700_000_001_000_000_000_i64,
         start_time_unix_nano: 1_700_000_000_000_000_000_i64,
         service_name: "checkout",
@@ -140,13 +140,13 @@ describe "OpenTelemetry 4-Signal Conformance (querious-otel)" do
         count: 100_u64,
         sum: 2500.0,
         quantile_values: [
-          Querious::Otel::OtelSummaryQuantile.new(0.5, 20.0),
-          Querious::Otel::OtelSummaryQuantile.new(0.99, 120.5),
+          Colonnade::Otel::OtelSummaryQuantile.new(0.5, 20.0),
+          Colonnade::Otel::OtelSummaryQuantile.new(0.99, 120.5),
         ],
       )
 
-      wire = Querious::Otel::OtlpProto.encode_metrics([exp_pt, sum_pt])
-      decoded = Querious::Otel::OtlpProto.decode_metrics(wire, tenant_id: "acme")
+      wire = Colonnade::Otel::OtlpProto.encode_metrics([exp_pt, sum_pt])
+      decoded = Colonnade::Otel::OtlpProto.decode_metrics(wire, tenant_id: "acme")
       decoded.size.should eq(2)
 
       by_name = decoded.index_by(&.name)
@@ -162,7 +162,7 @@ describe "OpenTelemetry 4-Signal Conformance (querious-otel)" do
       eh.min.should eq(0.01)
       eh.max.should eq(1.8)
       eh.start_time_unix_nano.should eq(1_700_000_000_000_000_000_i64)
-      eh.aggregation_temporality.should eq(Querious::Otel::OtlpProto::AGGREGATION_TEMPORALITY_DELTA)
+      eh.aggregation_temporality.should eq(Colonnade::Otel::OtlpProto::AGGREGATION_TEMPORALITY_DELTA)
       eh.flags.should eq(1_u32)
       JSON.parse(eh.metadata_json)["owner"].as_s.should eq("payments-team")
       eh.exemplars.size.should eq(1)
@@ -177,7 +177,7 @@ describe "OpenTelemetry 4-Signal Conformance (querious-otel)" do
     end
 
     it "prevents multi-pod series collisions via resource_id in series_id and queries SeriesStore via SQL" do
-      pod1 = Querious::Otel::OtelMetricPoint.new(
+      pod1 = Colonnade::Otel::OtelMetricPoint.new(
         time_unix_nano: 100_i64,
         service_name: "api",
         name: "http_requests_total",
@@ -187,7 +187,7 @@ describe "OpenTelemetry 4-Signal Conformance (querious-otel)" do
         tenant_id: "t1",
       )
       # Same attributes in different key order -> same series_id for same pod
-      pod1_reordered = Querious::Otel::OtelMetricPoint.new(
+      pod1_reordered = Colonnade::Otel::OtelMetricPoint.new(
         time_unix_nano: 200_i64,
         service_name: "api",
         name: "http_requests_total",
@@ -197,7 +197,7 @@ describe "OpenTelemetry 4-Signal Conformance (querious-otel)" do
         tenant_id: "t1",
       )
       # Different pod -> DIFFERENT resource_id and DIFFERENT series_id!
-      pod2 = Querious::Otel::OtelMetricPoint.new(
+      pod2 = Colonnade::Otel::OtelMetricPoint.new(
         time_unix_nano: 100_i64,
         service_name: "api",
         name: "http_requests_total",
@@ -212,14 +212,14 @@ describe "OpenTelemetry 4-Signal Conformance (querious-otel)" do
       pod1.series_id.should_not eq(pod2.series_id)
 
       with_checked_pool do |pool|
-        store = Querious::Otel::SeriesStore.new(max_series_per_tenant: 2_i64)
+        store = Colonnade::Otel::SeriesStore.new(max_series_per_tenant: 2_i64)
         store.record(pod1).should be_true
         store.record(pod1_reordered).should be_true
         store.record(pod2).should be_true
         store.series_count("t1").should eq(2_i64)
 
         # 3rd unique series exceeds cardinality cap
-        pod3 = Querious::Otel::OtelMetricPoint.new(
+        pod3 = Colonnade::Otel::OtelMetricPoint.new(
           time_unix_nano: 300_i64,
           service_name: "api",
           name: "http_requests_total",
@@ -230,7 +230,7 @@ describe "OpenTelemetry 4-Signal Conformance (querious-otel)" do
         )
         store.record(pod3, raise_on_cap: false).should be_false
 
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
         session.register_table("otel_series", store)
         batches = session.collect(session.sql("SELECT COUNT(*) AS cnt FROM otel_series WHERE tenant_id = 't1'"))
         begin
@@ -282,7 +282,7 @@ describe "OpenTelemetry 4-Signal Conformance (querious-otel)" do
       }
       JSON
 
-      logs = Querious::Otel::OtlpProto.decode_logs_json(json_payload, tenant_id: "acme")
+      logs = Colonnade::Otel::OtlpProto.decode_logs_json(json_payload, tenant_id: "acme")
       logs.size.should eq(2)
       l0 = logs[0]
       l0.time_unix_nano.should eq(1_700_000_001_000_000_000_i64)
@@ -300,8 +300,8 @@ describe "OpenTelemetry 4-Signal Conformance (querious-otel)" do
       logs[1].severity_number.should eq(24) # FATAL4
 
       # Protobuf round-trip preserves event_name, observed_time, trace_flags, structured body
-      wire = Querious::Otel::OtlpProto.encode_logs([l0])
-      rt = Querious::Otel::OtlpProto.decode_logs(wire)
+      wire = Colonnade::Otel::OtlpProto.encode_logs([l0])
+      rt = Colonnade::Otel::OtlpProto.decode_logs(wire)
       rt.size.should eq(1)
       rt[0].event_name.should eq("user.login.failed")
       rt[0].observed_time_unix_nano.should eq(1_700_000_001_000_500_000_i64)
@@ -313,7 +313,7 @@ describe "OpenTelemetry 4-Signal Conformance (querious-otel)" do
 
   describe "Profiles (OTLP v1development Protobuf/JSON + pprof)" do
     it "round-trips OTLP v1development profiles with dictionary, link_table trace correlation, multi-values, and queries via SQL" do
-      sample = Querious::Otel::OtelProfileSample.new(
+      sample = Colonnade::Otel::OtelProfileSample.new(
         time_unix_nano: 1_700_000_050_000_000_000_i64,
         duration_nano: 10_000_000_000_i64,
         service_name: "order-engine",
@@ -330,8 +330,8 @@ describe "OpenTelemetry 4-Signal Conformance (querious-otel)" do
         tenant_id: "acme",
       )
 
-      wire = Querious::Otel::ProfilesCodec.encode_otlp_profiles([sample])
-      decoded = Querious::Otel::ProfilesCodec.decode_otlp_profiles(wire, tenant_id: "acme")
+      wire = Colonnade::Otel::ProfilesCodec.encode_otlp_profiles([sample])
+      decoded = Colonnade::Otel::ProfilesCodec.decode_otlp_profiles(wire, tenant_id: "acme")
       decoded.size.should eq(1)
       d = decoded[0]
       d.service_name.should eq("order-engine")
@@ -387,7 +387,7 @@ describe "OpenTelemetry 4-Signal Conformance (querious-otel)" do
       }
       JSON
 
-      jdec = Querious::Otel::ProfilesCodec.decode_otlp_profiles_json(profiles_json)
+      jdec = Colonnade::Otel::ProfilesCodec.decode_otlp_profiles_json(profiles_json)
       jdec.size.should eq(1)
       jdec[0].service_name.should eq("json-svc")
       jdec[0].stack_trace.should eq("main;compute")
@@ -395,17 +395,17 @@ describe "OpenTelemetry 4-Signal Conformance (querious-otel)" do
       jdec[0].trace_id.should eq("deadbeefdeadbeefdeadbeefdeadbeef")
 
       # Also test pprof (gzip-compressed perftools.profiles.Profile) decoding & SQL query
-      pprof_raw = Querious::Otel::ProfilesCodec.encode_pprof([sample])
-      pprof_gz = Querious::Otel::Compression.compress_gzip(pprof_raw)
-      pprof_dec = Querious::Otel::ProfilesCodec.decode_pprof(pprof_gz, service_name: "pprof-svc", tenant_id: "acme")
+      pprof_raw = Colonnade::Otel::ProfilesCodec.encode_pprof([sample])
+      pprof_gz = Colonnade::Otel::Compression.compress_gzip(pprof_raw)
+      pprof_dec = Colonnade::Otel::ProfilesCodec.decode_pprof(pprof_gz, service_name: "pprof-svc", tenant_id: "acme")
       pprof_dec.size.should eq(1)
       pprof_dec[0].stack_trace.should eq("main;handle_order;pg_query")
       pprof_dec[0].values.should eq([42_000_000_i64, 12_i64])
       pprof_dec[0].trace_id.should eq("abcdef0123456789abcdef0123456789")
 
       with_checked_pool do |pool|
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-        hub = Querious::Otel::OtelIngestHub.new(pool: pool)
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        hub = Colonnade::Otel::OtelIngestHub.new(pool: pool)
         hub.register_tables(session)
         begin
           hub.push_profiles(pprof_dec).should eq(1_i64)
@@ -428,56 +428,56 @@ describe "OpenTelemetry 4-Signal Conformance (querious-otel)" do
       # Build a v0.31 ExportProfilesServiceRequest with dictionary.stack_table (field 7),
       # Sample.stack_index (field 1), Sample.values (field 2), Sample.timestamps_unix_nano (fixed64 field 5),
       # Profile.time_unix_nano (fixed64 field 3), and Profile.profile_id (bytes field 8).
-      w = Querious::Otel::WireWriter.new
-      rpw = Querious::Otel::WireWriter.new
-      rw = Querious::Otel::WireWriter.new
-      rw.write_message_field(1, Querious::Otel::OtlpProto.encode_key_value("service.name", JSON::Any.new("v031-svc")))
+      w = Colonnade::Otel::WireWriter.new
+      rpw = Colonnade::Otel::WireWriter.new
+      rw = Colonnade::Otel::WireWriter.new
+      rw.write_message_field(1, Colonnade::Otel::OtlpProto.encode_key_value("service.name", JSON::Any.new("v031-svc")))
       rpw.write_message_field(1, rw.to_slice)
 
-      spw = Querious::Otel::WireWriter.new
-      pw = Querious::Otel::WireWriter.new
-      vtw = Querious::Otel::WireWriter.new
+      spw = Colonnade::Otel::WireWriter.new
+      pw = Colonnade::Otel::WireWriter.new
+      vtw = Colonnade::Otel::WireWriter.new
       vtw.write_varint_field(1, 1) # "cpu"
       vtw.write_varint_field(2, 2) # "nanoseconds"
       pw.write_message_field(1, vtw.to_slice)
 
-      sw = Querious::Otel::WireWriter.new
+      sw = Colonnade::Otel::WireWriter.new
       sw.write_varint_field(1, 1) # stack_index = 1
       sw.write_packed_int64_field(2, [777_000_i64])
       sw.write_packed_fixed64_field(5, [1_700_000_099_000_000_000_u64])
       pw.write_message_field(2, sw.to_slice)
       pw.write_fixed64_field(3, 1_700_000_090_000_000_000_u64)
       pw.write_varint_field(4, 5_000_000_000_u64)
-      pw.write_bytes_field(8, Querious::Otel::OtlpProto.hex_to_bytes("11223344556677889900aabbccddeeff"))
+      pw.write_bytes_field(8, Colonnade::Otel::OtlpProto.hex_to_bytes("11223344556677889900aabbccddeeff"))
       spw.write_message_field(2, pw.to_slice)
       rpw.write_message_field(2, spw.to_slice)
       w.write_message_field(1, rpw.to_slice)
 
-      dw = Querious::Otel::WireWriter.new
+      dw = Colonnade::Otel::WireWriter.new
       dw.write_message_field(1, Bytes.empty) # mapping_table[0]
       dw.write_message_field(2, Bytes.empty) # location_table[0]
       [1, 2].each do |fi|
-        lw = Querious::Otel::WireWriter.new
-        lnw = Querious::Otel::WireWriter.new
+        lw = Colonnade::Otel::WireWriter.new
+        lnw = Colonnade::Otel::WireWriter.new
         lnw.write_varint_field(1, fi)
         lw.write_message_field(3, lnw.to_slice)
         dw.write_message_field(2, lw.to_slice)
       end
       dw.write_message_field(3, Bytes.empty) # function_table[0]
       [3, 4].each do |si|
-        fw = Querious::Otel::WireWriter.new
+        fw = Colonnade::Otel::WireWriter.new
         fw.write_varint_field(1, si)
         dw.write_message_field(3, fw.to_slice)
       end
       dw.write_message_field(4, Bytes.empty) # link_table[0]
       ["", "cpu", "nanoseconds", "leaf_fn", "root_fn"].each { |s| dw.write_string_field_always(5, s) }
       dw.write_message_field(7, Bytes.empty) # stack_table[0]
-      stw = Querious::Otel::WireWriter.new
+      stw = Colonnade::Otel::WireWriter.new
       stw.write_packed_int32_field(1, [1, 2])
       dw.write_message_field(7, stw.to_slice)
       w.write_message_field(2, dw.to_slice)
 
-      dec = Querious::Otel::ProfilesCodec.decode_otlp_profiles(w.to_slice, tenant_id: "v031-tenant")
+      dec = Colonnade::Otel::ProfilesCodec.decode_otlp_profiles(w.to_slice, tenant_id: "v031-tenant")
       dec.size.should eq(1)
       dec[0].service_name.should eq("v031-svc")
       dec[0].profile_id.should eq("11223344556677889900aabbccddeeff")

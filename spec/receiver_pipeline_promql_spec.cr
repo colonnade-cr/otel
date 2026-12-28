@@ -3,9 +3,9 @@ require "./spec_helper"
 describe "Hardened OtlpHttpReceiver, Pipeline, Remote-Write & PromQL" do
   describe "Pipeline: PiiRedactor & TailSampler" do
     it "scrubs sensitive keys and regex PII patterns before storage" do
-      redactor = Querious::Otel::PiiRedactor.new
+      redactor = Colonnade::Otel::PiiRedactor.new
 
-      log = Querious::Otel::OtelLogRecord.new(
+      log = Colonnade::Otel::OtelLogRecord.new(
         time_unix_nano: 100_i64,
         service_name: "auth",
         body: "Login failed for alice@example.com with SSN 123-45-6789 and Bearer tok_secret_123",
@@ -29,8 +29,8 @@ describe "Hardened OtlpHttpReceiver, Pipeline, Remote-Write & PromQL" do
     end
 
     it "keeps 100% of error and high-latency traces while sampling healthy traces deterministically" do
-      sampler = Querious::Otel::TailSampler.new(
-        Querious::Otel::TailSamplerConfig.new(
+      sampler = Colonnade::Otel::TailSampler.new(
+        Colonnade::Otel::TailSamplerConfig.new(
           keep_errors: true,
           latency_threshold_ns: 500_000_000_i64, # 500ms
           sample_rate: 0.0,                      # drop 100% of healthy fast traces
@@ -42,12 +42,12 @@ describe "Hardened OtlpHttpReceiver, Pipeline, Remote-Write & PromQL" do
       t0 = Time.utc(2026, 6, 1, 12, 0, 0)
       spans = [
         # Error trace (2 spans: root OK, child ERROR -> whole trace kept!)
-        Querious::Otel::OtelSpan.new(start_time_unix_nano: 1_000_i64, end_time_unix_nano: 2_000_i64, trace_id: "trace-err", span_id: "s1", status_code: 1),
-        Querious::Otel::OtelSpan.new(start_time_unix_nano: 1_100_i64, end_time_unix_nano: 1_900_i64, trace_id: "trace-err", span_id: "s2", status_code: 2),
+        Colonnade::Otel::OtelSpan.new(start_time_unix_nano: 1_000_i64, end_time_unix_nano: 2_000_i64, trace_id: "trace-err", span_id: "s1", status_code: 1),
+        Colonnade::Otel::OtelSpan.new(start_time_unix_nano: 1_100_i64, end_time_unix_nano: 1_900_i64, trace_id: "trace-err", span_id: "s2", status_code: 2),
         # Slow healthy trace (600ms > 500ms threshold -> kept!)
-        Querious::Otel::OtelSpan.new(start_time_unix_nano: 1_000_000_000_i64, end_time_unix_nano: 1_600_000_000_i64, trace_id: "trace-slow", span_id: "s3", status_code: 1),
+        Colonnade::Otel::OtelSpan.new(start_time_unix_nano: 1_000_000_000_i64, end_time_unix_nano: 1_600_000_000_i64, trace_id: "trace-slow", span_id: "s3", status_code: 1),
         # Fast healthy trace (10ms -> dropped!)
-        Querious::Otel::OtelSpan.new(start_time_unix_nano: 1_000_000_000_i64, end_time_unix_nano: 1_010_000_000_i64, trace_id: "trace-fast", span_id: "s4", status_code: 1),
+        Colonnade::Otel::OtelSpan.new(start_time_unix_nano: 1_000_000_000_i64, end_time_unix_nano: 1_010_000_000_i64, trace_id: "trace-fast", span_id: "s4", status_code: 1),
       ]
 
       sampler.add_spans(spans, now: t0).should be_empty
@@ -64,22 +64,22 @@ describe "Hardened OtlpHttpReceiver, Pipeline, Remote-Write & PromQL" do
   describe "Hardened OtlpHttpReceiver" do
     it "supports CORS, gzip & zstd decompression, zip-bomb 413 protection, auth 401/403, quota 429+Retry-After, partialSuccess, /v1development/profiles, /health, and Remote-Write" do
       with_checked_pool do |pool|
-        auth = Querious::Security::AuthProvider.new
-        auth.add_api_key("ingest-k1", "acme", [Querious::Security::Role::Ingest])
-        auth.add_api_key("query-only", "acme", [Querious::Security::Role::Query])
+        auth = Colonnade::Security::AuthProvider.new
+        auth.add_api_key("ingest-k1", "acme", [Colonnade::Security::Role::Ingest])
+        auth.add_api_key("query-only", "acme", [Colonnade::Security::Role::Query])
 
-        quota = Querious::Security::QuotaEnforcer.new(
-          Querious::Security::QuotaConfig.new(
+        quota = Colonnade::Security::QuotaEnforcer.new(
+          Colonnade::Security::QuotaConfig.new(
             ingest_events_per_sec: 100_i64,
             max_active_series: 1_i64,
           )
         )
-        meter = Querious::Security::UsageMeter.new
-        series_store = Querious::Otel::SeriesStore.new(max_series_per_tenant: 1_i64, quota_enforcer: quota)
-        hub = Querious::Otel::OtelIngestHub.new(pool: pool, series_store: series_store)
-        pipeline = Querious::Otel::Pipeline.new(hub, redactor: Querious::Otel::PiiRedactor.new, series_store: series_store)
+        meter = Colonnade::Security::UsageMeter.new
+        series_store = Colonnade::Otel::SeriesStore.new(max_series_per_tenant: 1_i64, quota_enforcer: quota)
+        hub = Colonnade::Otel::OtelIngestHub.new(pool: pool, series_store: series_store)
+        pipeline = Colonnade::Otel::Pipeline.new(hub, redactor: Colonnade::Otel::PiiRedactor.new, series_store: series_store)
 
-        receiver = Querious::Otel::OtlpHttpReceiver.new(
+        receiver = Colonnade::Otel::OtlpHttpReceiver.new(
           hub,
           host: "127.0.0.1",
           port: 0,
@@ -110,8 +110,8 @@ describe "Hardened OtlpHttpReceiver, Pipeline, Remote-Write & PromQL" do
             body: Bytes.empty,
           )
           unauth.status_code.should eq(401)
-          rpc = Querious::Otel::RpcStatus.from_proto(unauth.body.to_slice)
-          rpc.code.should eq(Querious::Otel::RpcStatus::CODE_UNAUTHENTICATED)
+          rpc = Colonnade::Otel::RpcStatus.from_proto(unauth.body.to_slice)
+          rpc.code.should eq(Colonnade::Otel::RpcStatus::CODE_UNAUTHENTICATED)
 
           # 4. Wrong role -> 403 Forbidden
           forb = HTTP::Client.post(
@@ -120,11 +120,11 @@ describe "Hardened OtlpHttpReceiver, Pipeline, Remote-Write & PromQL" do
             body: "{}",
           )
           forb.status_code.should eq(403)
-          JSON.parse(forb.body)["code"].as_i.should eq(Querious::Otel::RpcStatus::CODE_PERMISSION_DENIED)
+          JSON.parse(forb.body)["code"].as_i.should eq(Colonnade::Otel::RpcStatus::CODE_PERMISSION_DENIED)
 
           # 5. gzip-compressed /v1/logs
-          logs_wire = Querious::Otel::OtlpProto.encode_logs([
-            Querious::Otel::OtelLogRecord.new(time_unix_nano: 1_i64, service_name: "web", body: "contact bob@acme.io"),
+          logs_wire = Colonnade::Otel::OtlpProto.encode_logs([
+            Colonnade::Otel::OtelLogRecord.new(time_unix_nano: 1_i64, service_name: "web", body: "contact bob@acme.io"),
           ])
           gz_res = HTTP::Client.post(
             "http://127.0.0.1:#{port}/v1/logs",
@@ -133,14 +133,14 @@ describe "Hardened OtlpHttpReceiver, Pipeline, Remote-Write & PromQL" do
               "Content-Encoding" => "gzip",
               "Authorization"    => "Bearer ingest-k1",
             },
-            body: Querious::Otel::Compression.compress_gzip(logs_wire),
+            body: Colonnade::Otel::Compression.compress_gzip(logs_wire),
           )
           gz_res.status_code.should eq(200)
           hub.logs_ingested.should eq(1_i64)
 
           # 6. zstd-compressed /v1development/profiles
-          prof_wire = Querious::Otel::ProfilesCodec.encode_otlp_profiles([
-            Querious::Otel::OtelProfileSample.new(
+          prof_wire = Colonnade::Otel::ProfilesCodec.encode_otlp_profiles([
+            Colonnade::Otel::OtelProfileSample.new(
               time_unix_nano: 100_i64,
               service_name: "worker",
               sample_type: "cpu/nanoseconds",
@@ -155,13 +155,13 @@ describe "Hardened OtlpHttpReceiver, Pipeline, Remote-Write & PromQL" do
               "Content-Encoding" => "zstd",
               "Authorization"    => "Bearer ingest-k1",
             },
-            body: Querious::Otel::Compression.compress_zstd(prof_wire),
+            body: Colonnade::Otel::Compression.compress_zstd(prof_wire),
           )
           zstd_res.status_code.should eq(200)
           hub.profiles_ingested.should eq(1_i64)
 
           # 7. Zip-bomb protection -> 413 Payload Too Large (10KB of zeroes compressed to tiny zstd frame)
-          bomb = Querious::Otel::Compression.compress_zstd(Bytes.new(10_000, 0_u8))
+          bomb = Colonnade::Otel::Compression.compress_zstd(Bytes.new(10_000, 0_u8))
           bomb_res = HTTP::Client.post(
             "http://127.0.0.1:#{port}/v1/logs",
             headers: HTTP::Headers{
@@ -197,7 +197,7 @@ describe "Hardened OtlpHttpReceiver, Pipeline, Remote-Write & PromQL" do
           ps_body["partialSuccess"]["rejectedDataPoints"].as_s.should eq("1")
 
           # 9. Quota exceeded -> 429 Too Many Requests + Retry-After
-          quota.set_tenant_quota("acme", Querious::Security::QuotaConfig.new(ingest_bytes_per_sec: 5_i64))
+          quota.set_tenant_quota("acme", Colonnade::Security::QuotaConfig.new(ingest_bytes_per_sec: 5_i64))
           q_res = HTTP::Client.post(
             "http://127.0.0.1:#{port}/v1/logs",
             headers: HTTP::Headers{"Content-Type" => "application/json", "Authorization" => "Bearer ingest-k1"},
@@ -205,7 +205,7 @@ describe "Hardened OtlpHttpReceiver, Pipeline, Remote-Write & PromQL" do
           )
           q_res.status_code.should eq(429)
           q_res.headers["Retry-After"].to_i.should be >= 1
-          JSON.parse(q_res.body)["code"].as_i.should eq(Querious::Otel::RpcStatus::CODE_RESOURCE_EXHAUSTED)
+          JSON.parse(q_res.body)["code"].as_i.should eq(Colonnade::Otel::RpcStatus::CODE_RESOURCE_EXHAUSTED)
 
           # 10. UsageMeter recorded acme's ingestion
           snap = meter.snapshot("acme")
@@ -227,58 +227,58 @@ describe "Hardened OtlpHttpReceiver, Pipeline, Remote-Write & PromQL" do
 
         # Build Snappy-compressed Prometheus Remote-Write payload
         series = [
-          Querious::Otel::RemoteWriteCodec::PromTimeSeries.new(
+          Colonnade::Otel::RemoteWriteCodec::PromTimeSeries.new(
             labels: {"__name__" => "http_requests_total", "service" => "api", "env" => "prod", "status" => "200"},
             samples: [
-              Querious::Otel::RemoteWriteCodec::PromSample.new(100.0, base_ms),
-              Querious::Otel::RemoteWriteCodec::PromSample.new(160.0, base_ms + 60_000_i64),
-              Querious::Otel::RemoteWriteCodec::PromSample.new(280.0, base_ms + 120_000_i64),
+              Colonnade::Otel::RemoteWriteCodec::PromSample.new(100.0, base_ms),
+              Colonnade::Otel::RemoteWriteCodec::PromSample.new(160.0, base_ms + 60_000_i64),
+              Colonnade::Otel::RemoteWriteCodec::PromSample.new(280.0, base_ms + 120_000_i64),
             ],
           ),
-          Querious::Otel::RemoteWriteCodec::PromTimeSeries.new(
+          Colonnade::Otel::RemoteWriteCodec::PromTimeSeries.new(
             labels: {"__name__" => "http_requests_total", "service" => "api", "env" => "prod", "status" => "500"},
             samples: [
-              Querious::Otel::RemoteWriteCodec::PromSample.new(10.0, base_ms),
-              Querious::Otel::RemoteWriteCodec::PromSample.new(40.0, base_ms + 60_000_i64),
-              Querious::Otel::RemoteWriteCodec::PromSample.new(70.0, base_ms + 120_000_i64),
+              Colonnade::Otel::RemoteWriteCodec::PromSample.new(10.0, base_ms),
+              Colonnade::Otel::RemoteWriteCodec::PromSample.new(40.0, base_ms + 60_000_i64),
+              Colonnade::Otel::RemoteWriteCodec::PromSample.new(70.0, base_ms + 120_000_i64),
             ],
           ),
           # Histogram buckets for histogram_quantile(0.95, ...)
-          Querious::Otel::RemoteWriteCodec::PromTimeSeries.new(
+          Colonnade::Otel::RemoteWriteCodec::PromTimeSeries.new(
             labels: {"__name__" => "http_latency_bucket", "service" => "api", "le" => "0.1"},
-            samples: [Querious::Otel::RemoteWriteCodec::PromSample.new(50.0, base_ms + 120_000_i64)],
+            samples: [Colonnade::Otel::RemoteWriteCodec::PromSample.new(50.0, base_ms + 120_000_i64)],
           ),
-          Querious::Otel::RemoteWriteCodec::PromTimeSeries.new(
+          Colonnade::Otel::RemoteWriteCodec::PromTimeSeries.new(
             labels: {"__name__" => "http_latency_bucket", "service" => "api", "le" => "0.5"},
-            samples: [Querious::Otel::RemoteWriteCodec::PromSample.new(90.0, base_ms + 120_000_i64)],
+            samples: [Colonnade::Otel::RemoteWriteCodec::PromSample.new(90.0, base_ms + 120_000_i64)],
           ),
-          Querious::Otel::RemoteWriteCodec::PromTimeSeries.new(
+          Colonnade::Otel::RemoteWriteCodec::PromTimeSeries.new(
             labels: {"__name__" => "http_latency_bucket", "service" => "api", "le" => "1.0"},
-            samples: [Querious::Otel::RemoteWriteCodec::PromSample.new(100.0, base_ms + 120_000_i64)],
+            samples: [Colonnade::Otel::RemoteWriteCodec::PromSample.new(100.0, base_ms + 120_000_i64)],
           ),
-          Querious::Otel::RemoteWriteCodec::PromTimeSeries.new(
+          Colonnade::Otel::RemoteWriteCodec::PromTimeSeries.new(
             labels: {"__name__" => "http_latency_bucket", "service" => "api", "le" => "+Inf"},
-            samples: [Querious::Otel::RemoteWriteCodec::PromSample.new(100.0, base_ms + 120_000_i64)],
+            samples: [Colonnade::Otel::RemoteWriteCodec::PromSample.new(100.0, base_ms + 120_000_i64)],
           ),
         ]
 
-        snappy_payload = Querious::Otel::RemoteWriteCodec.encode(
+        snappy_payload = Colonnade::Otel::RemoteWriteCodec.encode(
           series,
-          metadata: {"http_requests_total" => Querious::Otel::RemoteWriteCodec::MetricMeta.new("sum", "Total HTTP requests", "1")},
+          metadata: {"http_requests_total" => Colonnade::Otel::RemoteWriteCodec::MetricMeta.new("sum", "Total HTTP requests", "1")},
         )
 
-        decoded_points = Querious::Otel::RemoteWriteCodec.decode(snappy_payload, tenant_id: "acme")
+        decoded_points = Colonnade::Otel::RemoteWriteCodec.decode(snappy_payload, tenant_id: "acme")
         decoded_points.size.should eq(10)
 
-        store = Querious::Otel::SeriesStore.new
+        store = Colonnade::Otel::SeriesStore.new
         decoded_points.each { |pt| store.record(pt) }
 
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-        batch = Querious::Otel::OtelBatchEncoder.encode_metrics(decoded_points, pool)
-        session.register_batches("otel_metrics", Querious::Otel::METRICS_SCHEMA, [batch])
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+        batch = Colonnade::Otel::OtelBatchEncoder.encode_metrics(decoded_points, pool)
+        session.register_batches("otel_metrics", Colonnade::Otel::METRICS_SCHEMA, [batch])
 
         begin
-          engine = Querious::Otel::PromQL::Engine.new(session, series_store: store)
+          engine = Colonnade::Otel::PromQL::Engine.new(session, series_store: store)
           eval_t = (base_ms + 120_000_i64).to_f64 / 1000.0
 
           # 1. Selector with regex matcher
