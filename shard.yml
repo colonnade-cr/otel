@@ -1,4 +1,4 @@
-name: colonnade-otel
+name: queryflow-otel
 version: 0.1.0
 
 authors:
@@ -6,14 +6,14 @@ authors:
 
 description: |
   OpenTelemetry OTLP (Protobuf & JSON) streaming ingestion into SQL tables (otel_logs, otel_metrics, otel_traces)
-  and OTLP/Prometheus metrics export for Colonnade.
+  and OTLP/Prometheus metrics export for QueryFlow.
 
 crystal: '>= 1.22.0'
 license: MIT
 
 dependencies:
-  colonnade-engine:
-    github: colonnade-cr/engine
+  queryflow-engine:
+    github: queryflow-cr/engine
     branch: main
   protobuf:
     github: Qard/protobuf.cr
@@ -21,12 +21,12 @@ dependencies:
   otlp:
     github: Qard/otlp.cr
     branch: main
-  colonnade-metrics:
-    github: colonnade-cr/metrics
+  queryflow-metrics:
+    github: queryflow-cr/metrics
     branch: main
-  colonnade-functions:
-    github: colonnade-cr/functions
+  queryflow-functions:
+    github: queryflow-cr/functions
     branch: main
-  colonnade-promql:
-    github: colonnade-cr/promql
+  queryflow-promql:
+    github: queryflow-cr/promql
     branch: main

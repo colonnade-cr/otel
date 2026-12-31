@@ -3,22 +3,22 @@ require "http/client"
 require "json"
 require "uri"
 require "wait_group"
-require "colonnade-engine"
+require "queryflow-engine"
 require "./otlp_proto"
 
-module Colonnade
+module QueryFlow
   module Otel
     # Normalized broker message envelope compatible with Kafka and NATS topics,
     # supporting both compact binary framing (`"QBE1"`) and JSON+Base64 encoding.
     #
     # ```
-    # env = Colonnade::Otel::BrokerEnvelope.new(
+    # env = QueryFlow::Otel::BrokerEnvelope.new(
     #   tenant_id: "acme",
     #   signal: "traces",
     #   encoding: "protobuf",
     #   payload: Bytes[1, 2, 3],
     # )
-    # decoded = Colonnade::Otel::BrokerEnvelope.decode(env.to_binary)
+    # decoded = QueryFlow::Otel::BrokerEnvelope.decode(env.to_binary)
     # ```
     struct BrokerEnvelope
       # 4-byte magic prefix (`"QBE1"`) identifying binary-framed envelopes.
@@ -69,11 +69,11 @@ module Colonnade
       # Decodes a `"QBE1"` binary broker envelope frame.
       def self.from_binary(bytes : Bytes) : BrokerEnvelope
         if bytes.size < 5 || bytes[0, 4] != BINARY_MAGIC
-          raise Colonnade::Error.new("Invalid BrokerEnvelope binary magic header")
+          raise QueryFlow::Error.new("Invalid BrokerEnvelope binary magic header")
         end
         version = bytes[4]
         unless version == BINARY_VERSION
-          raise Colonnade::Error.new("Unsupported BrokerEnvelope binary version: #{version}")
+          raise QueryFlow::Error.new("Unsupported BrokerEnvelope binary version: #{version}")
         end
 
         io = IO::Memory.new(bytes[5..], writable: false)
@@ -84,7 +84,7 @@ module Colonnade
         received_at_ns = io.read_bytes(Int64, IO::ByteFormat::BigEndian)
         payload_len = io.read_bytes(UInt32, IO::ByteFormat::BigEndian).to_i32
         if payload_len < 0 || io.pos + payload_len > bytes.size - 5
-          raise Colonnade::Error.new("Truncated BrokerEnvelope binary payload")
+          raise QueryFlow::Error.new("Truncated BrokerEnvelope binary payload")
         end
         payload = Bytes.new(payload_len)
         io.read_fully(payload) if payload_len > 0
@@ -122,10 +122,10 @@ module Colonnade
       def self.from_json(raw : String | Bytes) : BrokerEnvelope
         str = raw.is_a?(String) ? raw : String.new(raw)
         parsed = JSON.parse(str)
-        obj = parsed.as_h? || raise Colonnade::Error.new("BrokerEnvelope JSON must be an object")
+        obj = parsed.as_h? || raise QueryFlow::Error.new("BrokerEnvelope JSON must be an object")
 
         tenant_id = obj["tenant_id"]?.try(&.as_s?) || "default"
-        signal = obj["signal"]?.try(&.as_s?) || raise Colonnade::Error.new("BrokerEnvelope missing 'signal'")
+        signal = obj["signal"]?.try(&.as_s?) || raise QueryFlow::Error.new("BrokerEnvelope missing 'signal'")
         encoding = obj["encoding"]?.try(&.as_s?) || "protobuf"
         partition_key = obj["partition_key"]?.try(&.as_s?) || ""
         received_at_ns = obj["received_at_ns"]?.try(&.as_i64?) || Time.utc.to_unix_ns.to_i64
@@ -147,7 +147,7 @@ module Colonnade
           received_at_ns: received_at_ns,
         )
       rescue ex : JSON::ParseException | Base64::Error
-        raise Colonnade::Error.new("Invalid BrokerEnvelope JSON: #{ex.message}")
+        raise QueryFlow::Error.new("Invalid BrokerEnvelope JSON: #{ex.message}")
       end
 
       # Auto-detects `"QBE1"` binary framing vs JSON encoding and decodes.
@@ -213,11 +213,11 @@ module Colonnade
     # Prometheus metrics into any `on_batch : Proc(String, String, Bytes, Int64)`.
     #
     # ```
-    # bridge = Colonnade::Otel::BrokerIngestBridge.new(
+    # bridge = QueryFlow::Otel::BrokerIngestBridge.new(
     #   on_batch: ->(tenant : String, signal : String, payload : Bytes) { 1_i64 },
     #   worker_count: 2,
     # ).start
-    # bridge.submit(Colonnade::Otel::BrokerEnvelope.new("acme", "logs", "protobuf", Bytes.empty))
+    # bridge.submit(QueryFlow::Otel::BrokerEnvelope.new("acme", "logs", "protobuf", Bytes.empty))
     # bridge.stop
     # ```
     class BrokerIngestBridge
@@ -392,19 +392,19 @@ module Colonnade
       def to_prometheus : String
         s = stats
         String.build do |io|
-          io << "# TYPE colonnade_broker_bridge_messages_total counter\n"
-          io << "colonnade_broker_bridge_messages_total{status=\"enqueued\"} " << s.enqueued_messages << '\n'
-          io << "colonnade_broker_bridge_messages_total{status=\"processed\"} " << s.processed_messages << '\n'
-          io << "colonnade_broker_bridge_messages_total{status=\"failed\"} " << s.failed_messages << '\n'
-          io << "colonnade_broker_bridge_messages_total{status=\"dropped\"} " << s.dropped_messages << '\n'
-          io << "# TYPE colonnade_broker_bridge_events_total counter\n"
-          io << "colonnade_broker_bridge_events_total " << s.processed_events << '\n'
-          io << "# TYPE colonnade_broker_bridge_backpressure_total counter\n"
-          io << "colonnade_broker_bridge_backpressure_total " << s.backpressure_events << '\n'
-          io << "# TYPE colonnade_broker_bridge_in_flight gauge\n"
-          io << "colonnade_broker_bridge_in_flight " << s.in_flight << '\n'
-          io << "# TYPE colonnade_broker_bridge_bytes_total counter\n"
-          io << "colonnade_broker_bridge_bytes_total " << s.bytes_processed << '\n'
+          io << "# TYPE queryflow_broker_bridge_messages_total counter\n"
+          io << "queryflow_broker_bridge_messages_total{status=\"enqueued\"} " << s.enqueued_messages << '\n'
+          io << "queryflow_broker_bridge_messages_total{status=\"processed\"} " << s.processed_messages << '\n'
+          io << "queryflow_broker_bridge_messages_total{status=\"failed\"} " << s.failed_messages << '\n'
+          io << "queryflow_broker_bridge_messages_total{status=\"dropped\"} " << s.dropped_messages << '\n'
+          io << "# TYPE queryflow_broker_bridge_events_total counter\n"
+          io << "queryflow_broker_bridge_events_total " << s.processed_events << '\n'
+          io << "# TYPE queryflow_broker_bridge_backpressure_total counter\n"
+          io << "queryflow_broker_bridge_backpressure_total " << s.backpressure_events << '\n'
+          io << "# TYPE queryflow_broker_bridge_in_flight gauge\n"
+          io << "queryflow_broker_bridge_in_flight " << s.in_flight << '\n'
+          io << "# TYPE queryflow_broker_bridge_bytes_total counter\n"
+          io << "queryflow_broker_bridge_bytes_total " << s.bytes_processed << '\n'
         end
       end
 
@@ -497,7 +497,7 @@ module Colonnade
 
     # Raised by `OtlpDistributor#distribute!` when fewer than `write_quorum`
     # replicas acknowledged an OTLP write batch.
-    class QuorumFailedError < Colonnade::Error
+    class QuorumFailedError < QueryFlow::Error
       # Detailed `DistributeResult` describing acknowledged and failed replicas.
       getter result : DistributeResult
 
@@ -514,13 +514,13 @@ module Colonnade
     #
     # ```
     # peers = [
-    #   Colonnade::Otel::ReplicaTarget.new("ingester-1", "http://10.0.0.1:4318"),
-    #   Colonnade::Otel::ReplicaTarget.new("ingester-2", "http://10.0.0.2:4318"),
+    #   QueryFlow::Otel::ReplicaTarget.new("ingester-1", "http://10.0.0.1:4318"),
+    #   QueryFlow::Otel::ReplicaTarget.new("ingester-2", "http://10.0.0.2:4318"),
     # ]
     # router = ->(tenant : String, signal : String, key : String, rf : Int32) {
-    #   Colonnade::Otel::OtlpDistributor.consistent_hash_replicas(peers, tenant, signal, key, rf)
+    #   QueryFlow::Otel::OtlpDistributor.consistent_hash_replicas(peers, tenant, signal, key, rf)
     # }
-    # distributor = Colonnade::Otel::OtlpDistributor.new(router, replication_factor: 2, write_quorum: 1)
+    # distributor = QueryFlow::Otel::OtlpDistributor.new(router, replication_factor: 2, write_quorum: 1)
     # ```
     class OtlpDistributor
       # Router callback `(tenant_id, signal, partition_key, rf)` returning target replicas.
@@ -780,15 +780,15 @@ module Colonnade
       # Renders distributor request, quorum, retry, and fallback counters in Prometheus text format.
       def to_prometheus : String
         String.build do |io|
-          io << "# TYPE colonnade_otlp_distributor_requests_total counter\n"
-          io << "colonnade_otlp_distributor_requests_total " << requests_total << '\n'
-          io << "# TYPE colonnade_otlp_distributor_quorum_total counter\n"
-          io << "colonnade_otlp_distributor_quorum_total{outcome=\"success\"} " << quorum_succeeded << '\n'
-          io << "colonnade_otlp_distributor_quorum_total{outcome=\"failure\"} " << quorum_failed << '\n'
-          io << "# TYPE colonnade_otlp_distributor_replica_retries_total counter\n"
-          io << "colonnade_otlp_distributor_replica_retries_total " << replica_retries << '\n'
-          io << "# TYPE colonnade_otlp_distributor_local_fallbacks_total counter\n"
-          io << "colonnade_otlp_distributor_local_fallbacks_total " << local_fallbacks << '\n'
+          io << "# TYPE queryflow_otlp_distributor_requests_total counter\n"
+          io << "queryflow_otlp_distributor_requests_total " << requests_total << '\n'
+          io << "# TYPE queryflow_otlp_distributor_quorum_total counter\n"
+          io << "queryflow_otlp_distributor_quorum_total{outcome=\"success\"} " << quorum_succeeded << '\n'
+          io << "queryflow_otlp_distributor_quorum_total{outcome=\"failure\"} " << quorum_failed << '\n'
+          io << "# TYPE queryflow_otlp_distributor_replica_retries_total counter\n"
+          io << "queryflow_otlp_distributor_replica_retries_total " << replica_retries << '\n'
+          io << "# TYPE queryflow_otlp_distributor_local_fallbacks_total counter\n"
+          io << "queryflow_otlp_distributor_local_fallbacks_total " << local_fallbacks << '\n'
         end
       end
 
@@ -851,7 +851,7 @@ module Colonnade
           headers = HTTP::Headers{
             "Content-Type"                => content_type,
             "X-Scope-OrgID"               => tenant_id,
-            "X-Colonnade-Replica-Forward" => "1",
+            "X-QueryFlow-Replica-Forward" => "1",
           }
           if token = @auth_token
             unless token.empty?
@@ -860,7 +860,7 @@ module Colonnade
           end
           resp = client.post(uri.request_target, headers: headers, body: payload)
           unless resp.status_code >= 200 && resp.status_code < 300
-            raise Colonnade::Error.new("Replica #{target.node_id} returned HTTP #{resp.status_code}: #{resp.body}")
+            raise QueryFlow::Error.new("Replica #{target.node_id} returned HTTP #{resp.status_code}: #{resp.body}")
           end
           1_i64
         ensure

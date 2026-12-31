@@ -1,8 +1,8 @@
 require "file_utils"
 require "json"
-require "../src/colonnade-otel"
+require "../src/queryflow-otel"
 
-# Self-contained bidirectional protobuf validation suite for colonnade-otel:
+# Self-contained bidirectional protobuf validation suite for queryflow-otel:
 #   Direction 1 (Crystal -> Rust opentelemetry-proto 0.31 / prost 0.14):
 #     Crystal encodes OTLP ExportTraceServiceRequest, ExportLogsServiceRequest,
 #     and ExportMetricsServiceRequest protobuf bytes -> Rust decodes & verifies
@@ -12,10 +12,10 @@ require "../src/colonnade-otel"
 #     Rust encodes ExportTraceServiceRequest, ExportLogsServiceRequest, and
 #     ExportMetricsServiceRequest protobuf bytes (including Gauge double+int64,
 #     Sum, Histogram+Exemplar, ExponentialHistogram with negative ZigZag sint32
-#     scale/offset, and Summary quantiles) -> Crystal Colonnade::Otel::OtlpProto
+#     scale/offset, and Summary quantiles) -> Crystal QueryFlow::Otel::OtlpProto
 #     decodes & verifies every field!
 #
-# Run from shards/colonnade-otel:
+# Run from shards/queryflow-otel:
 #   crystal run -Dexecution_context interop/validate.cr
 
 RS_DIR = File.join(__DIR__, "rs")
@@ -63,11 +63,11 @@ def assert_close(actual : Float64?, expected : Float64, label : String, tol : Fl
 end
 
 puts "========================================================================"
-puts "colonnade-otel Bidirectional Protobuf Interop vs. opentelemetry-proto 0.31"
+puts "queryflow-otel Bidirectional Protobuf Interop vs. opentelemetry-proto 0.31"
 puts "========================================================================"
 
 t0 = Time.instant
-work_dir = File.tempname("colonnade_otel_interop")
+work_dir = File.tempname("queryflow_otel_interop")
 Dir.mkdir_p(work_dir)
 
 begin
@@ -79,7 +79,7 @@ begin
   puts "  [1/2] Direction 1: Crystal OtlpProto encode -> Rust opentelemetry-proto decode & verify..."
 
   crystal_spans = [
-    Colonnade::Otel::OtelSpan.new(
+    QueryFlow::Otel::OtelSpan.new(
       start_time_unix_nano: 1_700_000_000_000_000_000_i64,
       end_time_unix_nano: 1_700_000_000_045_000_000_i64,
       service_name: "checkout-api",
@@ -94,14 +94,14 @@ begin
       kind: 2,
       attributes_json: %({"http.request.method":"POST","http.response.status_code":201,"cart.total":149.95,"cart.express":true}),
       events: [
-        Colonnade::Otel::OtelSpanEvent.new(
+        QueryFlow::Otel::OtelSpanEvent.new(
           time_unix_nano: 1_700_000_000_020_000_000_i64,
           name: "payment.authorized",
           attributes_json: %({"provider":"stripe"}),
         ),
       ],
       links: [
-        Colonnade::Otel::OtelSpanLink.new(
+        QueryFlow::Otel::OtelSpanLink.new(
           trace_id: "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
           span_id: "b0b1b2b3b4b5b6b7",
           trace_state: "congo=t61rcWkgMzE",
@@ -111,10 +111,10 @@ begin
       ],
       schema_url: "https://opentelemetry.io/schemas/1.26.0",
       resource_attributes_json: %({"service.name":"checkout-api","deployment.environment":"production","host.arch":"arm64"}),
-      scope_name: "colonnade.http",
+      scope_name: "queryflow.http",
       scope_version: "2.1.0",
     ),
-    Colonnade::Otel::OtelSpan.new(
+    QueryFlow::Otel::OtelSpan.new(
       start_time_unix_nano: 1_700_000_000_010_000_000_i64,
       end_time_unix_nano: 1_700_000_000_035_000_000_i64,
       service_name: "checkout-api",
@@ -128,13 +128,13 @@ begin
       attributes_json: %({"db.system":"postgresql"}),
       schema_url: "https://opentelemetry.io/schemas/1.26.0",
       resource_attributes_json: %({"service.name":"checkout-api","deployment.environment":"production","host.arch":"arm64"}),
-      scope_name: "colonnade.http",
+      scope_name: "queryflow.http",
       scope_version: "2.1.0",
     ),
   ]
 
   crystal_logs = [
-    Colonnade::Otel::OtelLogRecord.new(
+    QueryFlow::Otel::OtelLogRecord.new(
       time_unix_nano: 1_700_000_010_000_000_000_i64,
       observed_time_unix_nano: 1_700_000_010_000_500_000_i64,
       severity_number: 17,
@@ -147,10 +147,10 @@ begin
       event_name: "invoice.failed",
       attributes_json: %({"order.id":99,"retryable":false}),
       resource_attributes_json: %({"service.name":"billing-worker","service.version":"4.2.0"}),
-      scope_name: "colonnade.logger",
+      scope_name: "queryflow.logger",
       scope_version: "1.0.0",
     ),
-    Colonnade::Otel::OtelLogRecord.new(
+    QueryFlow::Otel::OtelLogRecord.new(
       time_unix_nano: 1_700_000_011_000_000_000_i64,
       severity_number: 9,
       severity_text: "INFO",
@@ -159,13 +159,13 @@ begin
       body_type: "kvlist",
       body_json: %({"action":"reconcile","processed":42}),
       resource_attributes_json: %({"service.name":"billing-worker","service.version":"4.2.0"}),
-      scope_name: "colonnade.logger",
+      scope_name: "queryflow.logger",
       scope_version: "1.0.0",
     ),
   ]
 
   crystal_metrics = [
-    Colonnade::Otel::OtelMetricPoint.new(
+    QueryFlow::Otel::OtelMetricPoint.new(
       time_unix_nano: 1_700_000_020_000_000_000_i64,
       start_time_unix_nano: 1_700_000_000_000_000_000_i64,
       service_name: "edge-proxy",
@@ -176,7 +176,7 @@ begin
       unit: "1",
       attributes_json: %({"cpu.mode":"user"}),
       exemplars: [
-        Colonnade::Otel::OtelExemplar.new(
+        QueryFlow::Otel::OtelExemplar.new(
           time_unix_nano: 1_700_000_019_000_000_000_i64,
           value: 0.725,
           trace_id: "0102030405060708090a0b0c0d0e0f10",
@@ -184,10 +184,10 @@ begin
         ),
       ],
       resource_attributes_json: %({"service.name":"edge-proxy","cloud.region":"us-east-1"}),
-      scope_name: "colonnade.metrics",
+      scope_name: "queryflow.metrics",
       scope_version: "0.9.0",
     ),
-    Colonnade::Otel::OtelMetricPoint.new(
+    QueryFlow::Otel::OtelMetricPoint.new(
       time_unix_nano: 1_700_000_020_000_000_000_i64,
       start_time_unix_nano: 1_700_000_000_000_000_000_i64,
       service_name: "edge-proxy",
@@ -195,21 +195,21 @@ begin
       metric_type: "sum",
       value: 142.0,
       unit: "{req}",
-      aggregation_temporality: Colonnade::Otel::OtlpProto::AGGREGATION_TEMPORALITY_CUMULATIVE,
+      aggregation_temporality: QueryFlow::Otel::OtlpProto::AGGREGATION_TEMPORALITY_CUMULATIVE,
       is_monotonic: true,
       attributes_json: %({"http.route":"/v1/orders","http.status_code":200}),
       resource_attributes_json: %({"service.name":"edge-proxy","cloud.region":"us-east-1"}),
-      scope_name: "colonnade.metrics",
+      scope_name: "queryflow.metrics",
       scope_version: "0.9.0",
     ),
-    Colonnade::Otel::OtelMetricPoint.new(
+    QueryFlow::Otel::OtelMetricPoint.new(
       time_unix_nano: 1_700_000_020_000_000_000_i64,
       start_time_unix_nano: 1_700_000_000_000_000_000_i64,
       service_name: "edge-proxy",
       name: "http.server.duration",
       metric_type: "histogram",
       unit: "ms",
-      aggregation_temporality: Colonnade::Otel::OtlpProto::AGGREGATION_TEMPORALITY_CUMULATIVE,
+      aggregation_temporality: QueryFlow::Otel::OtlpProto::AGGREGATION_TEMPORALITY_CUMULATIVE,
       count: 10_u64,
       sum: 245.5,
       min: 1.25,
@@ -218,14 +218,14 @@ begin
       explicit_bounds: [10.0, 50.0, 100.0],
       attributes_json: %({"http.method":"GET"}),
       resource_attributes_json: %({"service.name":"edge-proxy","cloud.region":"us-east-1"}),
-      scope_name: "colonnade.metrics",
+      scope_name: "queryflow.metrics",
       scope_version: "0.9.0",
     ),
   ]
 
-  traces_pb = Colonnade::Otel::OtlpProto.encode_traces(crystal_spans)
-  logs_pb = Colonnade::Otel::OtlpProto.encode_logs(crystal_logs)
-  metrics_pb = Colonnade::Otel::OtlpProto.encode_metrics(crystal_metrics)
+  traces_pb = QueryFlow::Otel::OtlpProto.encode_traces(crystal_spans)
+  logs_pb = QueryFlow::Otel::OtlpProto.encode_logs(crystal_logs)
+  metrics_pb = QueryFlow::Otel::OtlpProto.encode_metrics(crystal_metrics)
 
   File.write(File.join(work_dir, "traces.pb"), traces_pb)
   File.write(File.join(work_dir, "logs.pb"), logs_pb)
@@ -251,7 +251,7 @@ begin
 
   # 2a. Decode Rust traces
   rust_traces_bytes = File.read(File.join(work_dir, "rust_traces.pb")).to_slice
-  spans = Colonnade::Otel::OtlpProto.decode_traces(rust_traces_bytes)
+  spans = QueryFlow::Otel::OtlpProto.decode_traces(rust_traces_bytes)
   assert_eq(spans.size, 2, "decoded Rust span count")
 
   s0 = spans[0]
@@ -309,7 +309,7 @@ begin
 
   # 2b. Decode Rust logs
   rust_logs_bytes = File.read(File.join(work_dir, "rust_logs.pb")).to_slice
-  logs = Colonnade::Otel::OtlpProto.decode_logs(rust_logs_bytes)
+  logs = QueryFlow::Otel::OtlpProto.decode_logs(rust_logs_bytes)
   assert_eq(logs.size, 2, "decoded Rust log count")
 
   l0 = logs[0]
@@ -343,7 +343,7 @@ begin
 
   # 2c. Decode Rust metrics
   rust_metrics_bytes = File.read(File.join(work_dir, "rust_metrics.pb")).to_slice
-  metrics = Colonnade::Otel::OtlpProto.decode_metrics(rust_metrics_bytes)
+  metrics = QueryFlow::Otel::OtlpProto.decode_metrics(rust_metrics_bytes)
   assert_eq(metrics.size, 6, "decoded Rust metric datapoints (2 gauge + 1 sum + 1 hist + 1 exp_hist + 1 summary)")
 
   g_arena = metrics.find { |m| m.name == "memory.usage" && JSON.parse(m.attributes_json)["pool"].as_s == "arena" }.not_nil!
@@ -361,7 +361,7 @@ begin
 
   m_sum = metrics.find { |m| m.name == "rpc.requests" }.not_nil!
   assert_eq(m_sum.metric_type, "sum", "m_sum.metric_type")
-  assert_eq(m_sum.aggregation_temporality, Colonnade::Otel::OtlpProto::AGGREGATION_TEMPORALITY_DELTA, "m_sum.temporality")
+  assert_eq(m_sum.aggregation_temporality, QueryFlow::Otel::OtlpProto::AGGREGATION_TEMPORALITY_DELTA, "m_sum.temporality")
   assert_eq(m_sum.is_monotonic?, true, "m_sum.is_monotonic?")
   assert_close(m_sum.value, 9001.0, "m_sum.value")
 
@@ -400,9 +400,9 @@ begin
   puts "    · Verified Rust -> Crystal protobuf (traces=#{rust_traces_bytes.size}B, logs=#{rust_logs_bytes.size}B, metrics=#{rust_metrics_bytes.size}B)"
 
   elapsed_ms = (Time.instant - t0).total_milliseconds.round(1)
-  puts "=> PASS colonnade-otel (bidirectional traces/logs/metrics protobuf verified, #{elapsed_ms}ms)"
+  puts "=> PASS queryflow-otel (bidirectional traces/logs/metrics protobuf verified, #{elapsed_ms}ms)"
 rescue ex
-  puts "=> FAIL colonnade-otel: #{ex.class}: #{ex.message}"
+  puts "=> FAIL queryflow-otel: #{ex.class}: #{ex.message}"
   exit 1
 ensure
   FileUtils.rm_rf(work_dir)

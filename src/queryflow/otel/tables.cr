@@ -1,11 +1,11 @@
-require "colonnade-engine"
+require "queryflow-engine"
 require "./otlp_proto"
 require "./profiles"
 require "./series_store"
 
-module Colonnade
+module QueryFlow
   module Otel
-    # Standard Colonnade columnar schema for OpenTelemetry logs (`otel_logs`).
+    # Standard QueryFlow columnar schema for OpenTelemetry logs (`otel_logs`).
     LOGS_SCHEMA = Arrow::Schema.new([
       Arrow::Field.new("time_unix_nano", Arrow::DataType.int64, nullable: false),
       Arrow::Field.new("severity_number", Arrow::DataType.int32, nullable: false),
@@ -17,7 +17,7 @@ module Colonnade
       Arrow::Field.new("attributes_json", Arrow::DataType.utf8_view, nullable: false),
     ])
 
-    # Standard Colonnade columnar schema for OpenTelemetry metrics (`otel_metrics`).
+    # Standard QueryFlow columnar schema for OpenTelemetry metrics (`otel_metrics`).
     METRICS_SCHEMA = Arrow::Schema.new([
       Arrow::Field.new("time_unix_nano", Arrow::DataType.int64, nullable: false),
       Arrow::Field.new("service_name", Arrow::DataType.utf8_view, nullable: false),
@@ -28,7 +28,7 @@ module Colonnade
       Arrow::Field.new("attributes_json", Arrow::DataType.utf8_view, nullable: false),
     ])
 
-    # Standard Colonnade columnar schema for OpenTelemetry traces (`otel_traces`).
+    # Standard QueryFlow columnar schema for OpenTelemetry traces (`otel_traces`).
     TRACES_SCHEMA = Arrow::Schema.new([
       Arrow::Field.new("start_time_unix_nano", Arrow::DataType.int64, nullable: false),
       Arrow::Field.new("end_time_unix_nano", Arrow::DataType.int64, nullable: false),
@@ -42,7 +42,7 @@ module Colonnade
       Arrow::Field.new("attributes_json", Arrow::DataType.utf8_view, nullable: false),
     ])
 
-    # Standard Colonnade columnar schema for OpenTelemetry / pprof profiles (`otel_profiles`).
+    # Standard QueryFlow columnar schema for OpenTelemetry / pprof profiles (`otel_profiles`).
     PROFILES_SCHEMA = Arrow::Schema.new([
       Arrow::Field.new("time_unix_nano", Arrow::DataType.int64, nullable: false),
       Arrow::Field.new("duration_nano", Arrow::DataType.int64, nullable: false),
@@ -58,13 +58,13 @@ module Colonnade
       Arrow::Field.new("tenant_id", Arrow::DataType.utf8_view, nullable: false),
     ])
 
-    # Encodes canonical OpenTelemetry records into off-GC Colonnade `RecordBatch`es
+    # Encodes canonical OpenTelemetry records into off-GC QueryFlow `RecordBatch`es
     # with exception-safe column cleanup so no off-GC buffers can leak.
     #
     # ```
     # pool = Arrow::MemoryPool.new
-    # batch = Colonnade::Otel::OtelBatchEncoder.encode_logs(
-    #   [Colonnade::Otel::OtelLogRecord.new(service_name: "api", body: "started")],
+    # batch = QueryFlow::Otel::OtelBatchEncoder.encode_logs(
+    #   [QueryFlow::Otel::OtelLogRecord.new(service_name: "api", body: "started")],
     #   pool: pool,
     # )
     # batch.release
@@ -471,14 +471,14 @@ module Colonnade
     end
 
     # Manages bounded streaming channels for `otel_logs`, `otel_metrics`,
-    # `otel_traces`, and `otel_profiles`, registers tables on any `Colonnade::Session`,
+    # `otel_traces`, and `otel_profiles`, registers tables on any `QueryFlow::Session`,
     # and guarantees deterministic off-GC `RecordBatch` release on shutdown.
     #
     # ```
-    # hub = Colonnade::Otel::OtelIngestHub.new
-    # session = Colonnade::Session.new
+    # hub = QueryFlow::Otel::OtelIngestHub.new
+    # session = QueryFlow::Session.new
     # hub.register_tables(session)
-    # hub.push_logs([Colonnade::Otel::OtelLogRecord.new(service_name: "api", body: "ok")])
+    # hub.push_logs([QueryFlow::Otel::OtelLogRecord.new(service_name: "api", body: "ok")])
     # hub.finish
     # batches = session.collect(session.sql("SELECT service_name, body FROM otel_logs"))
     # batches.each(&.release)

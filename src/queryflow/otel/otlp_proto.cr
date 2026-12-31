@@ -5,14 +5,14 @@ require "sync"
 require "protobuf"
 require "otlp"
 
-module Colonnade
+module QueryFlow
   module Otel
     # Canonical OpenTelemetry Semantic Conventions extractor covering
     # `service.*`, `http.*`, `db.*`, `rpc.*`, `messaging.*`, `k8s.*`,
     # `gen_ai.*`, `cloud.*`, `host.*`, `container.*`, `process.*`, and `faas.*`.
     #
     # ```
-    # attrs = Colonnade::Otel::SemConv.extract(
+    # attrs = QueryFlow::Otel::SemConv.extract(
     #   %({"http.request.method":"GET","custom.key":"ignored"}),
     #   %({"service.name":"api"}),
     # )
@@ -58,8 +58,8 @@ module Colonnade
     # + sorted datapoint attributes.
     #
     # ```
-    # res_id = Colonnade::Otel::SeriesIdentity.compute_resource_id(%({"service.name":"api"}))
-    # sid = Colonnade::Otel::SeriesIdentity.compute_series_id("acme", res_id, "cpu_usage", %({"host":"a"}))
+    # res_id = QueryFlow::Otel::SeriesIdentity.compute_resource_id(%({"service.name":"api"}))
+    # sid = QueryFlow::Otel::SeriesIdentity.compute_series_id("acme", res_id, "cpu_usage", %({"host":"a"}))
     # ```
     module SeriesIdentity
       extend self
@@ -117,11 +117,11 @@ module Colonnade
     # delegating protobuf wire encoding/decoding to `::OTLP::Protobuf`.
     #
     # ```
-    # status = Colonnade::Otel::RpcStatus.new(
-    #   Colonnade::Otel::RpcStatus::CODE_INVALID_ARGUMENT,
+    # status = QueryFlow::Otel::RpcStatus.new(
+    #   QueryFlow::Otel::RpcStatus::CODE_INVALID_ARGUMENT,
     #   "Invalid OTLP payload",
     # )
-    # roundtrip = Colonnade::Otel::RpcStatus.from_proto(status.to_proto)
+    # roundtrip = QueryFlow::Otel::RpcStatus.from_proto(status.to_proto)
     # ```
     struct RpcStatus
       # gRPC status code `OK` (`0`).
@@ -615,10 +615,10 @@ module Colonnade
     # - `Export*ServiceResponse` (`partial_success`) & `google.rpc.Status`
     #
     # ```
-    # bytes = Colonnade::Otel::OtlpProto.encode_logs([
-    #   Colonnade::Otel::OtelLogRecord.new(service_name: "api", body: "started"),
+    # bytes = QueryFlow::Otel::OtlpProto.encode_logs([
+    #   QueryFlow::Otel::OtelLogRecord.new(service_name: "api", body: "started"),
     # ])
-    # records = Colonnade::Otel::OtlpProto.decode_logs(bytes)
+    # records = QueryFlow::Otel::OtlpProto.decode_logs(bytes)
     # ```
     module OtlpProto
       extend self
@@ -1059,10 +1059,10 @@ module Colonnade
       # using a pooled off-GC `Protobuf::FastWriter`.
       #
       # ```
-      # bytes = Colonnade::Otel::OtlpProto.encode_traces([
-      #   Colonnade::Otel::OtelSpan.new(service_name: "api", name: "GET /items"),
+      # bytes = QueryFlow::Otel::OtlpProto.encode_traces([
+      #   QueryFlow::Otel::OtelSpan.new(service_name: "api", name: "GET /items"),
       # ])
-      # spans = Colonnade::Otel::OtlpProto.decode_traces(bytes)
+      # spans = QueryFlow::Otel::OtlpProto.decode_traces(bytes)
       # ```
       def encode_traces(spans : Array(OtelSpan)) : Bytes
         return Bytes.empty if spans.empty?

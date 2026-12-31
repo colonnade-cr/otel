@@ -1,12 +1,12 @@
 require "compress/gzip"
 require "sync"
-require "colonnade-engine"
+require "queryflow-engine"
 
-module Colonnade
+module QueryFlow
   module Otel
     # Raised when an HTTP request body or decompressed payload exceeds configured
     # safety limits (anti-zip-bomb protection -> HTTP 413 Payload Too Large).
-    class PayloadTooLargeError < Colonnade::Error
+    class PayloadTooLargeError < QueryFlow::Error
       # Configured maximum byte limit that was exceeded.
       getter limit_bytes : Int64
 
@@ -71,7 +71,7 @@ module Colonnade
       def initialize(initial_capacity : Int32 = DEFAULT_INITIAL_CAPACITY)
         cap = Math.max(initial_capacity, 64)
         raw = LibC.malloc(LibC::SizeT.new(cap))
-        raise Colonnade::Error.new("Failed to allocate #{cap}-byte native scratch buffer") if raw.null?
+        raise QueryFlow::Error.new("Failed to allocate #{cap}-byte native scratch buffer") if raw.null?
         @ptr = raw.as(Pointer(UInt8))
         @cap = cap
         @len = 0
@@ -129,7 +129,7 @@ module Colonnade
       # Grows the underlying native buffer via `LibC.realloc` to hold at least `needed` bytes.
       def ensure_capacity(needed : Int32) : Nil
         return if needed <= @cap
-        raise Colonnade::Error.new("NativeByteBuffer capacity overflow") if needed < 0
+        raise QueryFlow::Error.new("NativeByteBuffer capacity overflow") if needed < 0
         new_cap = @cap.to_i64
         new_cap = 64_i64 if new_cap < 64_i64
         while new_cap < needed.to_i64
@@ -139,7 +139,7 @@ module Colonnade
           new_cap = needed.to_i64
         end
         raw = LibC.realloc(@ptr.as(Void*), LibC::SizeT.new(new_cap))
-        raise Colonnade::Error.new("Failed to grow native scratch buffer to #{new_cap} bytes") if raw.null?
+        raise QueryFlow::Error.new("Failed to grow native scratch buffer to #{new_cap} bytes") if raw.null?
         @ptr = raw.as(Pointer(UInt8))
         @cap = new_cap.to_i32
         @capacity = @cap
@@ -150,7 +150,7 @@ module Colonnade
       @[AlwaysInline]
       def writable_slice(min_bytes : Int32) : Bytes
         needed = @len.to_i64 + min_bytes.to_i64
-        raise Colonnade::Error.new("NativeByteBuffer size overflow") if needed > Int32::MAX.to_i64
+        raise QueryFlow::Error.new("NativeByteBuffer size overflow") if needed > Int32::MAX.to_i64
         ensure_capacity(needed.to_i32)
         Bytes.new(@ptr + @len, @cap - @len)
       end
@@ -167,7 +167,7 @@ module Colonnade
         n = slice.size
         return if n == 0
         needed = @len.to_i64 + n.to_i64
-        raise Colonnade::Error.new("NativeByteBuffer size overflow") if needed > Int32::MAX.to_i64
+        raise QueryFlow::Error.new("NativeByteBuffer size overflow") if needed > Int32::MAX.to_i64
         ensure_capacity(needed.to_i32)
         Intrinsics.memcpy((@ptr + @len).as(Void*), slice.to_unsafe.as(Void*), n.to_u64, false)
         @len += n
@@ -200,7 +200,7 @@ module Colonnade
     # rather than pinned in the pool.
     #
     # ```
-    # pool = Colonnade::Otel::ScratchBufferPool.new
+    # pool = QueryFlow::Otel::ScratchBufferPool.new
     # bytes = pool.with_buffer do |buf|
     #   buf.write("hello".to_slice)
     #   buf.to_gc_bytes
@@ -298,8 +298,8 @@ module Colonnade
     #
     # ```
     # raw = "hello telemetry".to_slice
-    # gz = Colonnade::Otel::Compression.compress_gzip(raw)
-    # restored = Colonnade::Otel::Compression.decompress(gz, "gzip")
+    # gz = QueryFlow::Otel::Compression.compress_gzip(raw)
+    # restored = QueryFlow::Otel::Compression.decompress(gz, "gzip")
     # ```
     module Compression
       extend self
@@ -397,7 +397,7 @@ module Colonnade
         when "snappy"
           with_decompressed_snappy(bytes, max_bytes) { |s| yield s }
         else
-          raise Colonnade::Error.new("Unsupported Content-Encoding: #{enc}")
+          raise QueryFlow::Error.new("Unsupported Content-Encoding: #{enc}")
         end
       end
 
@@ -466,7 +466,7 @@ module Colonnade
           )
           if LibZstd.is_error(written) != 0
             msg = String.new(LibZstd.get_error_name(written))
-            raise Colonnade::Error.new("Zstd compression failed: #{msg}")
+            raise QueryFlow::Error.new("Zstd compression failed: #{msg}")
           end
           buf.advance(written.to_i32)
           yield buf.to_slice
@@ -490,7 +490,7 @@ module Colonnade
 
         declared = LibZstd.get_frame_content_size(bytes.to_unsafe.as(Void*), bytes.size.to_u64)
         if declared == ZSTD_CONTENTSIZE_ERROR
-          raise Colonnade::Error.new("Invalid zstd payload: malformed frame header")
+          raise QueryFlow::Error.new("Invalid zstd payload: malformed frame header")
         elsif declared != ZSTD_CONTENTSIZE_UNKNOWN
           if max_bytes > 0 && declared > max_bytes.to_u64
             raise PayloadTooLargeError.new(
@@ -584,13 +584,13 @@ module Colonnade
         end
 
         raw = LibC.malloc(LibC::SizeT.new(sizeof(LibZ::ZStream)))
-        raise Colonnade::Error.new("Failed to allocate zlib inflate stream") if raw.null?
+        raise QueryFlow::Error.new("Failed to allocate zlib inflate stream") if raw.null?
         Intrinsics.memset(raw, 0_u8, sizeof(LibZ::ZStream).to_u64, false)
         stream = raw.as(Pointer(LibZ::ZStream))
         ret = LibZ.inflateInit2(stream, LibZ::MAX_BITS + 16, LibZ.zlibVersion, sizeof(LibZ::ZStream))
         unless ret.ok?
           LibC.free(stream.as(Void*))
-          raise Colonnade::Error.new("zlib inflateInit2 failed: #{ret}")
+          raise QueryFlow::Error.new("zlib inflateInit2 failed: #{ret}")
         end
         stream
       end
@@ -621,7 +621,7 @@ module Colonnade
         end
 
         raw = LibC.malloc(LibC::SizeT.new(sizeof(LibZ::ZStream)))
-        raise Colonnade::Error.new("Failed to allocate zlib deflate stream") if raw.null?
+        raise QueryFlow::Error.new("Failed to allocate zlib deflate stream") if raw.null?
         Intrinsics.memset(raw, 0_u8, sizeof(LibZ::ZStream).to_u64, false)
         stream = raw.as(Pointer(LibZ::ZStream))
         ret = LibZ.deflateInit2(
@@ -636,7 +636,7 @@ module Colonnade
         )
         unless ret.ok?
           LibC.free(stream.as(Void*))
-          raise Colonnade::Error.new("zlib deflateInit2 failed: #{ret}")
+          raise QueryFlow::Error.new("zlib deflateInit2 failed: #{ret}")
         end
         stream
       end
@@ -697,7 +697,7 @@ module Colonnade
                 # Support concatenated gzip members (RFC 1952)
                 reset_ret = LibZReset.inflate_reset(stream)
                 unless reset_ret.ok?
-                  raise Colonnade::Error.new("Invalid gzip payload: #{reset_ret}")
+                  raise QueryFlow::Error.new("Invalid gzip payload: #{reset_ret}")
                 end
               else
                 reusable = true
@@ -705,17 +705,17 @@ module Colonnade
               end
             when LibZ::Error::OK
               if stream.value.avail_in == 0_u32 && produced == 0
-                raise Colonnade::Error.new("Invalid gzip payload: truncated gzip stream")
+                raise QueryFlow::Error.new("Invalid gzip payload: truncated gzip stream")
               end
             when LibZ::Error::BUF_ERROR
               if stream.value.avail_out == 0_u32
                 # Output slice filled; loop to grow buffer
               else
-                raise Colonnade::Error.new("Invalid gzip payload: truncated gzip stream")
+                raise QueryFlow::Error.new("Invalid gzip payload: truncated gzip stream")
               end
             else
               msg = stream.value.msg.null? ? ret.to_s : String.new(stream.value.msg)
-              raise Colonnade::Error.new("Invalid gzip payload: #{msg}")
+              raise QueryFlow::Error.new("Invalid gzip payload: #{msg}")
             end
           end
         ensure
@@ -747,7 +747,7 @@ module Colonnade
             when LibZ::Error::OK, LibZ::Error::BUF_ERROR
               # Needs more output buffer space
             else
-              raise Colonnade::Error.new("Gzip compression failed: #{ret}")
+              raise QueryFlow::Error.new("Gzip compression failed: #{ret}")
             end
           end
         ensure
@@ -759,12 +759,12 @@ module Colonnade
         dstream = @@zstd_dstream_mutex.synchronize { @@zstd_dstreams.pop? }
         unless dstream
           dstream = LibZstd.create_dstream
-          raise Colonnade::Error.new("Failed to allocate Zstd DStream") if dstream.null?
+          raise QueryFlow::Error.new("Failed to allocate Zstd DStream") if dstream.null?
         end
         init_res = LibZstd.init_dstream(dstream)
         if LibZstd.is_error(init_res) != 0
           LibZstd.free_dstream(dstream)
-          raise Colonnade::Error.new("Zstd init failed: #{String.new(LibZstd.get_error_name(init_res))}")
+          raise QueryFlow::Error.new("Zstd init failed: #{String.new(LibZstd.get_error_name(init_res))}")
         end
         dstream
       end
@@ -813,7 +813,7 @@ module Colonnade
             )
             ret = ::LibZstd.decompress_stream(dstream, pointerof(out_buf), pointerof(in_buf))
             if LibZstd.is_error(ret) != 0
-              raise Colonnade::Error.new("Invalid zstd payload: #{String.new(LibZstd.get_error_name(ret))}")
+              raise QueryFlow::Error.new("Invalid zstd payload: #{String.new(LibZstd.get_error_name(ret))}")
             end
             last_ret = ret
             if out_buf.pos > 0
@@ -847,7 +847,7 @@ module Colonnade
             )
             ret = ::LibZstd.decompress_stream(dstream, pointerof(out_buf), pointerof(in_buf))
             if LibZstd.is_error(ret) != 0
-              raise Colonnade::Error.new("Invalid zstd payload: #{String.new(LibZstd.get_error_name(ret))}")
+              raise QueryFlow::Error.new("Invalid zstd payload: #{String.new(LibZstd.get_error_name(ret))}")
             end
             if out_buf.pos > 0
               produced = out_buf.pos.to_i64
@@ -860,7 +860,7 @@ module Colonnade
               end
               buf.advance(produced.to_i32)
             elsif ret == last_ret
-              raise Colonnade::Error.new("Truncated zstd frame")
+              raise QueryFlow::Error.new("Truncated zstd frame")
             end
             last_ret = ret
           end
@@ -877,13 +877,13 @@ module Colonnade
         uncompressed_len = 0_u64
         shift = 0
         loop do
-          raise Colonnade::Error.new("Truncated Snappy length varint") if pos >= len
+          raise QueryFlow::Error.new("Truncated Snappy length varint") if pos >= len
           b = input[pos]
           pos += 1
           uncompressed_len |= (b.to_u64 & 0x7F_u64) << shift
           break if (b & 0x80_u8) == 0_u8
           shift += 7
-          raise Colonnade::Error.new("Snappy length varint overflow") if shift > 35
+          raise QueryFlow::Error.new("Snappy length varint overflow") if shift > 35
         end
 
         if max_bytes > 0 && uncompressed_len > max_bytes.to_u64
@@ -913,58 +913,58 @@ module Colonnade
                       when 0..59
                         lit_len_code + 1
                       when 60
-                        raise Colonnade::Error.new("Truncated Snappy literal length") if pos + 1 > len
+                        raise QueryFlow::Error.new("Truncated Snappy literal length") if pos + 1 > len
                         v = input[pos].to_i32 + 1
                         pos += 1
                         v
                       when 61
-                        raise Colonnade::Error.new("Truncated Snappy literal length") if pos + 2 > len
+                        raise QueryFlow::Error.new("Truncated Snappy literal length") if pos + 2 > len
                         v = (input[pos].to_i32 | (input[pos + 1].to_i32 << 8)) + 1
                         pos += 2
                         v
                       when 62
-                        raise Colonnade::Error.new("Truncated Snappy literal length") if pos + 3 > len
+                        raise QueryFlow::Error.new("Truncated Snappy literal length") if pos + 3 > len
                         v = (input[pos].to_i32 | (input[pos + 1].to_i32 << 8) | (input[pos + 2].to_i32 << 16)) + 1
                         pos += 3
                         v
                       else # 63
-                        raise Colonnade::Error.new("Truncated Snappy literal length") if pos + 4 > len
+                        raise QueryFlow::Error.new("Truncated Snappy literal length") if pos + 4 > len
                         v = (input[pos].to_u32 | (input[pos + 1].to_u32 << 8) | (input[pos + 2].to_u32 << 16) | (input[pos + 3].to_u32 << 24)).to_i64 + 1_i64
                         pos += 4
-                        raise Colonnade::Error.new("Snappy literal length overflow") if v > target
+                        raise QueryFlow::Error.new("Snappy literal length overflow") if v > target
                         v.to_i32
                       end
 
             if pos + lit_len > len || out_pos + lit_len > target
-              raise Colonnade::Error.new("Snappy literal out of bounds")
+              raise QueryFlow::Error.new("Snappy literal out of bounds")
             end
             dst[out_pos, lit_len].copy_from(input[pos, lit_len])
             pos += lit_len
             out_pos += lit_len
           when 1_u8 # Copy with 1-byte offset
-            raise Colonnade::Error.new("Truncated Snappy copy-1") if pos >= len
+            raise QueryFlow::Error.new("Truncated Snappy copy-1") if pos >= len
             copy_len = ((tag >> 2) & 0x07_u8).to_i32 + 4
             offset = (((tag.to_i32 & 0xE0) << 3) | input[pos].to_i32)
             pos += 1
             out_pos = apply_snappy_copy(dst, out_pos, offset, copy_len, target)
           when 2_u8 # Copy with 2-byte offset
-            raise Colonnade::Error.new("Truncated Snappy copy-2") if pos + 2 > len
+            raise QueryFlow::Error.new("Truncated Snappy copy-2") if pos + 2 > len
             copy_len = (tag >> 2).to_i32 + 1
             offset = input[pos].to_i32 | (input[pos + 1].to_i32 << 8)
             pos += 2
             out_pos = apply_snappy_copy(dst, out_pos, offset, copy_len, target)
           else # 3_u8: Copy with 4-byte offset
-            raise Colonnade::Error.new("Truncated Snappy copy-4") if pos + 4 > len
+            raise QueryFlow::Error.new("Truncated Snappy copy-4") if pos + 4 > len
             copy_len = (tag >> 2).to_i32 + 1
             offset_u = input[pos].to_u32 | (input[pos + 1].to_u32 << 8) | (input[pos + 2].to_u32 << 16) | (input[pos + 3].to_u32 << 24)
             pos += 4
-            raise Colonnade::Error.new("Snappy copy-4 offset out of bounds") if offset_u == 0 || offset_u > out_pos.to_u32
+            raise QueryFlow::Error.new("Snappy copy-4 offset out of bounds") if offset_u == 0 || offset_u > out_pos.to_u32
             out_pos = apply_snappy_copy(dst, out_pos, offset_u.to_i32, copy_len, target)
           end
         end
 
         if out_pos != target
-          raise Colonnade::Error.new("Snappy decompressed length mismatch: expected #{target}, got #{out_pos}")
+          raise QueryFlow::Error.new("Snappy decompressed length mismatch: expected #{target}, got #{out_pos}")
         end
       end
 
@@ -1031,7 +1031,7 @@ module Colonnade
       @[AlwaysInline]
       private def apply_snappy_copy(dst : Bytes, out_pos : Int32, offset : Int32, copy_len : Int32, target : Int32) : Int32
         if offset <= 0 || offset > out_pos || out_pos + copy_len > target
-          raise Colonnade::Error.new("Invalid Snappy copy offset=#{offset} len=#{copy_len} out_pos=#{out_pos}")
+          raise QueryFlow::Error.new("Invalid Snappy copy offset=#{offset} len=#{copy_len} out_pos=#{out_pos}")
         end
         src = out_pos - offset
         i = 0
