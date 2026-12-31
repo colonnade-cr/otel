@@ -2,7 +2,7 @@ require "json"
 require "./otlp_proto"
 require "./compression"
 
-module Colonnade
+module QueryFlow
   module Otel
     # Sample value type descriptor (`type_name` and `unit`) inside an OTLP or pprof profile.
     struct ProfileValueType
@@ -250,15 +250,15 @@ module Colonnade
     # into canonical `OtelProfileSample` structures.
     #
     # ```
-    # payload = Colonnade::Otel::ProfilesCodec.encode_otlp_profiles([
-    #   Colonnade::Otel::OtelProfileSample.new(
+    # payload = QueryFlow::Otel::ProfilesCodec.encode_otlp_profiles([
+    #   QueryFlow::Otel::OtelProfileSample.new(
     #     service_name: "api",
     #     sample_type: "cpu/nanoseconds",
     #     values: [1_000_000_i64],
     #     stack_trace: "main;handle_request;parse",
     #   ),
     # ])
-    # samples = Colonnade::Otel::ProfilesCodec.decode_otlp_profiles(payload)
+    # samples = QueryFlow::Otel::ProfilesCodec.decode_otlp_profiles(payload)
     # ```
     module ProfilesCodec
       extend self

@@ -147,7 +147,7 @@ fn verify_crystal(dir: &Path) -> Result<()> {
     }
     let ss = &rs.scope_spans[0];
     let scope = ss.scope.as_ref().context("missing trace scope")?;
-    if scope.name != "colonnade.http" || scope.version != "2.1.0" {
+    if scope.name != "queryflow.http" || scope.version != "2.1.0" {
         bail!("unexpected trace scope: {scope:?}");
     }
     if ss.spans.len() != 2 {
@@ -247,7 +247,7 @@ fn verify_crystal(dir: &Path) -> Result<()> {
     assert_str_attr(&log_res_attrs, "service.version", "4.2.0")?;
     let sl = &rl.scope_logs[0];
     let log_scope = sl.scope.as_ref().context("missing log scope")?;
-    if log_scope.name != "colonnade.logger" || log_scope.version != "1.0.0" {
+    if log_scope.name != "queryflow.logger" || log_scope.version != "1.0.0" {
         bail!("unexpected log scope: {log_scope:?}");
     }
     if sl.log_records.len() != 2 {
@@ -305,7 +305,7 @@ fn verify_crystal(dir: &Path) -> Result<()> {
 
     let sm = &rm.scope_metrics[0];
     let m_scope = sm.scope.as_ref().context("missing metric scope")?;
-    if m_scope.name != "colonnade.metrics" || m_scope.version != "0.9.0" {
+    if m_scope.name != "queryflow.metrics" || m_scope.version != "0.9.0" {
         bail!("unexpected metric scope: {m_scope:?}");
     }
     if sm.metrics.len() != 3 {
@@ -649,7 +649,7 @@ fn generate_rust(dir: &Path) -> Result<()> {
                         metadata: vec![],
                         data: Some(MetricData::Histogram(Histogram {
                             data_points: vec![HistogramDataPoint {
-                                attributes: vec![kv_str("engine", "colonnade")],
+                                attributes: vec![kv_str("engine", "queryflow")],
                                 start_time_unix_nano: 1_710_000_000_000_000_000,
                                 time_unix_nano: 1_710_000_060_000_000_000,
                                 count: 15,

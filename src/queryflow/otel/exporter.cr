@@ -1,17 +1,17 @@
 require "json"
-require "colonnade-metrics"
+require "queryflow-metrics"
 require "./otlp_proto"
 
-module Colonnade
+module QueryFlow
   module Otel
-    # Renders Colonnade runtime query telemetry (`Metrics::QueryRegistry`) and
+    # Renders QueryFlow runtime query telemetry (`Metrics::QueryRegistry`) and
     # off-GC `Arrow::MemoryPool` statistics in Prometheus text exposition
     # format (0.0.4).
     #
     # ```
-    # registry = Colonnade::Metrics::QueryRegistry.new
+    # registry = QueryFlow::Metrics::QueryRegistry.new
     # pool = Arrow::MemoryPool.new
-    # body = Colonnade::Otel::PrometheusExporter.render(registry, pool: pool)
+    # body = QueryFlow::Otel::PrometheusExporter.render(registry, pool: pool)
     # puts body
     # ```
     module PrometheusExporter
@@ -56,61 +56,61 @@ module Colonnade
 
         String.build do |io|
           # 1. Total queries by state
-          io << "# HELP colonnade_queries_total Total number of executed queries by state.\n"
-          io << "# TYPE colonnade_queries_total counter\n"
+          io << "# HELP queryflow_queries_total Total number of executed queries by state.\n"
+          io << "# TYPE queryflow_queries_total counter\n"
           if state_counts.empty?
-            io << "colonnade_queries_total{state=\"completed\"} 0\n"
+            io << "queryflow_queries_total{state=\"completed\"} 0\n"
           else
             state_counts.keys.sort.each do |state|
-              io << "colonnade_queries_total{state=\"" << escape_label(state) << "\"} " << state_counts[state] << '\n'
+              io << "queryflow_queries_total{state=\"" << escape_label(state) << "\"} " << state_counts[state] << '\n'
             end
           end
 
           # 2. Query duration
-          io << "# HELP colonnade_query_duration_seconds_total Cumulative query execution duration in seconds.\n"
-          io << "# TYPE colonnade_query_duration_seconds_total counter\n"
-          io << "colonnade_query_duration_seconds_total " << format_float(total_duration_ns.to_f64 / 1_000_000_000.0) << '\n'
+          io << "# HELP queryflow_query_duration_seconds_total Cumulative query execution duration in seconds.\n"
+          io << "# TYPE queryflow_query_duration_seconds_total counter\n"
+          io << "queryflow_query_duration_seconds_total " << format_float(total_duration_ns.to_f64 / 1_000_000_000.0) << '\n'
 
-          io << "# HELP colonnade_query_duration_seconds_max Maximum observed query execution duration in seconds.\n"
-          io << "# TYPE colonnade_query_duration_seconds_max gauge\n"
-          io << "colonnade_query_duration_seconds_max " << format_float(max_duration_ns.to_f64 / 1_000_000_000.0) << '\n'
+          io << "# HELP queryflow_query_duration_seconds_max Maximum observed query execution duration in seconds.\n"
+          io << "# TYPE queryflow_query_duration_seconds_max gauge\n"
+          io << "queryflow_query_duration_seconds_max " << format_float(max_duration_ns.to_f64 / 1_000_000_000.0) << '\n'
 
           # 3. Rows emitted & query peak memory
-          io << "# HELP colonnade_query_output_rows_total Total number of output rows emitted across executed queries.\n"
-          io << "# TYPE colonnade_query_output_rows_total counter\n"
-          io << "colonnade_query_output_rows_total " << total_output_rows << '\n'
+          io << "# HELP queryflow_query_output_rows_total Total number of output rows emitted across executed queries.\n"
+          io << "# TYPE queryflow_query_output_rows_total counter\n"
+          io << "queryflow_query_output_rows_total " << total_output_rows << '\n'
 
-          io << "# HELP colonnade_query_peak_memory_bytes Maximum observed query peak off-GC memory usage in bytes.\n"
-          io << "# TYPE colonnade_query_peak_memory_bytes gauge\n"
-          io << "colonnade_query_peak_memory_bytes " << max_peak_mem << '\n'
+          io << "# HELP queryflow_query_peak_memory_bytes Maximum observed query peak off-GC memory usage in bytes.\n"
+          io << "# TYPE queryflow_query_peak_memory_bytes gauge\n"
+          io << "queryflow_query_peak_memory_bytes " << max_peak_mem << '\n'
 
           # 4. Per-operator metrics
           unless op_rows.empty?
             sorted_ops = op_rows.keys.sort
 
-            io << "# HELP colonnade_operator_output_rows_total Total rows emitted per physical operator.\n"
-            io << "# TYPE colonnade_operator_output_rows_total counter\n"
+            io << "# HELP queryflow_operator_output_rows_total Total rows emitted per physical operator.\n"
+            io << "# TYPE queryflow_operator_output_rows_total counter\n"
             sorted_ops.each do |op|
-              io << "colonnade_operator_output_rows_total{operator=\"" << escape_label(op) << "\"} " << op_rows[op] << '\n'
+              io << "queryflow_operator_output_rows_total{operator=\"" << escape_label(op) << "\"} " << op_rows[op] << '\n'
             end
 
-            io << "# HELP colonnade_operator_output_batches_total Total batches emitted per physical operator.\n"
-            io << "# TYPE colonnade_operator_output_batches_total counter\n"
+            io << "# HELP queryflow_operator_output_batches_total Total batches emitted per physical operator.\n"
+            io << "# TYPE queryflow_operator_output_batches_total counter\n"
             sorted_ops.each do |op|
-              io << "colonnade_operator_output_batches_total{operator=\"" << escape_label(op) << "\"} " << op_batches[op] << '\n'
+              io << "queryflow_operator_output_batches_total{operator=\"" << escape_label(op) << "\"} " << op_batches[op] << '\n'
             end
 
-            io << "# HELP colonnade_operator_compute_seconds_total Cumulative compute duration in seconds per physical operator.\n"
-            io << "# TYPE colonnade_operator_compute_seconds_total counter\n"
+            io << "# HELP queryflow_operator_compute_seconds_total Cumulative compute duration in seconds per physical operator.\n"
+            io << "# TYPE queryflow_operator_compute_seconds_total counter\n"
             sorted_ops.each do |op|
               sec = op_compute_ns[op].to_f64 / 1_000_000_000.0
-              io << "colonnade_operator_compute_seconds_total{operator=\"" << escape_label(op) << "\"} " << format_float(sec) << '\n'
+              io << "queryflow_operator_compute_seconds_total{operator=\"" << escape_label(op) << "\"} " << format_float(sec) << '\n'
             end
 
-            io << "# HELP colonnade_operator_peak_memory_bytes Peak off-GC memory usage in bytes per physical operator.\n"
-            io << "# TYPE colonnade_operator_peak_memory_bytes gauge\n"
+            io << "# HELP queryflow_operator_peak_memory_bytes Peak off-GC memory usage in bytes per physical operator.\n"
+            io << "# TYPE queryflow_operator_peak_memory_bytes gauge\n"
             sorted_ops.each do |op|
-              io << "colonnade_operator_peak_memory_bytes{operator=\"" << escape_label(op) << "\"} " << op_peak_mem[op] << '\n'
+              io << "queryflow_operator_peak_memory_bytes{operator=\"" << escape_label(op) << "\"} " << op_peak_mem[op] << '\n'
             end
           end
 
@@ -121,25 +121,25 @@ module Colonnade
             total_allocs = hits + misses
             hit_rate = total_allocs > 0_i64 ? (hits.to_f64 / total_allocs.to_f64) : 0.0
 
-            io << "# HELP colonnade_memory_pool_used_bytes Current off-GC memory pool bytes in use.\n"
-            io << "# TYPE colonnade_memory_pool_used_bytes gauge\n"
-            io << "colonnade_memory_pool_used_bytes " << mp.used_bytes << '\n'
+            io << "# HELP queryflow_memory_pool_used_bytes Current off-GC memory pool bytes in use.\n"
+            io << "# TYPE queryflow_memory_pool_used_bytes gauge\n"
+            io << "queryflow_memory_pool_used_bytes " << mp.used_bytes << '\n'
 
-            io << "# HELP colonnade_memory_pool_peak_bytes Peak off-GC memory pool bytes allocated.\n"
-            io << "# TYPE colonnade_memory_pool_peak_bytes gauge\n"
-            io << "colonnade_memory_pool_peak_bytes " << mp.peak_bytes << '\n'
+            io << "# HELP queryflow_memory_pool_peak_bytes Peak off-GC memory pool bytes allocated.\n"
+            io << "# TYPE queryflow_memory_pool_peak_bytes gauge\n"
+            io << "queryflow_memory_pool_peak_bytes " << mp.peak_bytes << '\n'
 
-            io << "# HELP colonnade_memory_pool_live_allocations Current number of live off-GC allocations.\n"
-            io << "# TYPE colonnade_memory_pool_live_allocations gauge\n"
-            io << "colonnade_memory_pool_live_allocations " << mp.live_allocations << '\n'
+            io << "# HELP queryflow_memory_pool_live_allocations Current number of live off-GC allocations.\n"
+            io << "# TYPE queryflow_memory_pool_live_allocations gauge\n"
+            io << "queryflow_memory_pool_live_allocations " << mp.live_allocations << '\n'
 
-            io << "# HELP colonnade_memory_pool_cached_bytes Current off-GC slab cache bytes retained.\n"
-            io << "# TYPE colonnade_memory_pool_cached_bytes gauge\n"
-            io << "colonnade_memory_pool_cached_bytes " << mp.cached_bytes << '\n'
+            io << "# HELP queryflow_memory_pool_cached_bytes Current off-GC slab cache bytes retained.\n"
+            io << "# TYPE queryflow_memory_pool_cached_bytes gauge\n"
+            io << "queryflow_memory_pool_cached_bytes " << mp.cached_bytes << '\n'
 
-            io << "# HELP colonnade_memory_pool_slab_hit_rate Ratio of slab cache hits to total off-GC allocations.\n"
-            io << "# TYPE colonnade_memory_pool_slab_hit_rate gauge\n"
-            io << "colonnade_memory_pool_slab_hit_rate " << format_float(hit_rate) << '\n'
+            io << "# HELP queryflow_memory_pool_slab_hit_rate Ratio of slab cache hits to total off-GC allocations.\n"
+            io << "# TYPE queryflow_memory_pool_slab_hit_rate gauge\n"
+            io << "queryflow_memory_pool_slab_hit_rate " << format_float(hit_rate) << '\n'
           end
         end
       end
@@ -153,15 +153,15 @@ module Colonnade
       end
     end
 
-    # Encodes Colonnade's own `Metrics::QueryRegistry` telemetry (and optional
+    # Encodes QueryFlow's own `Metrics::QueryRegistry` telemetry (and optional
     # `Arrow::MemoryPool` stats) into an official OTLP
     # `ExportMetricsServiceRequest` Protobuf payload.
     #
     # ```
-    # registry = Colonnade::Metrics::QueryRegistry.new
-    # payload = Colonnade::Otel::OtlpMetricsExporter.export_protobuf(
+    # registry = QueryFlow::Metrics::QueryRegistry.new
+    # payload = QueryFlow::Otel::OtlpMetricsExporter.export_protobuf(
     #   registry,
-    #   service_name: "colonnade-node",
+    #   service_name: "queryflow-node",
     # )
     # ```
     module OtlpMetricsExporter
@@ -171,7 +171,7 @@ module Colonnade
       # serialized OTLP `ExportMetricsServiceRequest` Protobuf payload.
       def export_protobuf(
         registry : Metrics::QueryRegistry,
-        service_name : String = "colonnade",
+        service_name : String = "queryflow",
         pool : Arrow::MemoryPool? = nil,
       ) : Bytes
         points = build_points(registry, service_name, pool)
@@ -182,7 +182,7 @@ module Colonnade
       # snapshots and optional `Arrow::MemoryPool` statistics.
       def build_points(
         registry : Metrics::QueryRegistry,
-        service_name : String = "colonnade",
+        service_name : String = "queryflow",
         pool : Arrow::MemoryPool? = nil,
       ) : Array(OtelMetricPoint)
         now_ns = Time.utc.to_unix_ns.to_i64
@@ -206,7 +206,7 @@ module Colonnade
           points << OtelMetricPoint.new(
             time_unix_nano: now_ns,
             service_name: service_name,
-            name: "colonnade.queries.total",
+            name: "queryflow.queries.total",
             metric_type: "sum",
             value: 0.0,
             unit: "{queries}",
@@ -217,7 +217,7 @@ module Colonnade
             points << OtelMetricPoint.new(
               time_unix_nano: now_ns,
               service_name: service_name,
-              name: "colonnade.queries.total",
+              name: "queryflow.queries.total",
               metric_type: "sum",
               value: state_counts[state].to_f64,
               unit: "{queries}",
@@ -229,7 +229,7 @@ module Colonnade
         points << OtelMetricPoint.new(
           time_unix_nano: now_ns,
           service_name: service_name,
-          name: "colonnade.query.duration_ns",
+          name: "queryflow.query.duration_ns",
           metric_type: "sum",
           value: total_duration_ns.to_f64,
           unit: "ns",
@@ -238,7 +238,7 @@ module Colonnade
         points << OtelMetricPoint.new(
           time_unix_nano: now_ns,
           service_name: service_name,
-          name: "colonnade.query.output_rows",
+          name: "queryflow.query.output_rows",
           metric_type: "sum",
           value: total_output_rows.to_f64,
           unit: "{rows}",
@@ -247,7 +247,7 @@ module Colonnade
         points << OtelMetricPoint.new(
           time_unix_nano: now_ns,
           service_name: service_name,
-          name: "colonnade.query.peak_memory_bytes",
+          name: "queryflow.query.peak_memory_bytes",
           metric_type: "gauge",
           value: max_peak_mem.to_f64,
           unit: "By",
@@ -269,7 +269,7 @@ module Colonnade
           points << OtelMetricPoint.new(
             time_unix_nano: now_ns,
             service_name: service_name,
-            name: "colonnade.operator.output_rows",
+            name: "queryflow.operator.output_rows",
             metric_type: "sum",
             value: op_rows[op].to_f64,
             unit: "{rows}",
@@ -278,7 +278,7 @@ module Colonnade
           points << OtelMetricPoint.new(
             time_unix_nano: now_ns,
             service_name: service_name,
-            name: "colonnade.operator.output_batches",
+            name: "queryflow.operator.output_batches",
             metric_type: "sum",
             value: op_batches[op].to_f64,
             unit: "{batches}",
@@ -287,7 +287,7 @@ module Colonnade
           points << OtelMetricPoint.new(
             time_unix_nano: now_ns,
             service_name: service_name,
-            name: "colonnade.operator.compute_ns",
+            name: "queryflow.operator.compute_ns",
             metric_type: "sum",
             value: op_compute_ns[op].to_f64,
             unit: "ns",
@@ -304,7 +304,7 @@ module Colonnade
           points << OtelMetricPoint.new(
             time_unix_nano: now_ns,
             service_name: service_name,
-            name: "colonnade.memory_pool.used_bytes",
+            name: "queryflow.memory_pool.used_bytes",
             metric_type: "gauge",
             value: mp.used_bytes.to_f64,
             unit: "By",
@@ -312,7 +312,7 @@ module Colonnade
           points << OtelMetricPoint.new(
             time_unix_nano: now_ns,
             service_name: service_name,
-            name: "colonnade.memory_pool.slab_hit_rate",
+            name: "queryflow.memory_pool.slab_hit_rate",
             metric_type: "gauge",
             value: hit_rate,
             unit: "1",
