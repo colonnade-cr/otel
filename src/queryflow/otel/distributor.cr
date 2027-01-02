@@ -159,12 +159,14 @@ module QueryFlow
         end
       end
 
+      # Writes a big-endian `UInt32` byte-length prefix followed by `value`'s UTF-8 bytes.
       private def write_len_str(io : IO, value : String) : Nil
         slice = value.to_slice
         io.write_bytes(slice.size.to_u32, IO::ByteFormat::BigEndian)
         io.write(slice) unless slice.empty?
       end
 
+      # Reads a big-endian `UInt32` byte-length-prefixed UTF-8 string from `io`.
       private def self.read_len_str(io : IO) : String
         len = io.read_bytes(UInt32, IO::ByteFormat::BigEndian).to_i32
         return "" if len == 0
@@ -408,6 +410,7 @@ module QueryFlow
         end
       end
 
+      # Invokes `@on_batch` for `env` with exponential-backoff retries, updating atomic stats.
       private def dispatch_envelope(env : BrokerEnvelope) : Int64
         attempt = 0
         last_err : Exception? = nil
@@ -437,6 +440,7 @@ module QueryFlow
         end
       end
 
+      # Spawns a worker fiber via `@runtime_env` when configured, otherwise `spawn`.
       private def spawn_worker(&block : ->) : Fiber
         if env = @runtime_env
           env.spawn_work(&block)
@@ -792,6 +796,7 @@ module QueryFlow
         end
       end
 
+      # Dispatches a payload to a single `ReplicaTarget` (local or remote) with exponential-backoff retries.
       private def send_to_replica(
         target : ReplicaTarget,
         tenant_id : String,
@@ -834,6 +839,7 @@ module QueryFlow
         end
       end
 
+      # Forwards an OTLP batch to a remote replica over HTTP POST with tenant and optional bearer auth headers.
       private def http_forward(
         target : ReplicaTarget,
         tenant_id : String,
@@ -868,6 +874,7 @@ module QueryFlow
         end
       end
 
+      # Maps an OTLP signal name (`"traces"`, `"logs"`, `"metrics"`, `"profiles"`) to its HTTP ingest path.
       private def signal_path(signal : String) : String
         case signal.downcase
         when "traces", "trace"     then "/v1/traces"
@@ -878,6 +885,7 @@ module QueryFlow
         end
       end
 
+      # Spawns a replica fan-out fiber via `@runtime_env` when configured, otherwise `spawn`.
       private def spawn_worker(&block : ->) : Fiber
         if env = @runtime_env
           env.spawn_work(&block)

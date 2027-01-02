@@ -158,6 +158,8 @@ module QueryFlow
         end
       end
 
+      # Top-level HTTP router dispatching CORS preflight, `/health`, `/metrics`,
+      # OTLP ingest endpoints, and Prometheus Remote-Write requests.
       private def handle_request(context : HTTP::Server::Context) : Nil
         req = context.request
         res = context.response
@@ -214,6 +216,8 @@ module QueryFlow
         end
       end
 
+      # Handles `POST /v1/{logs,metrics,traces}` and `/v1development/profiles`,
+      # enforcing auth, compression limits, quotas, pipeline processing, and OTLP responses.
       private def handle_otlp_ingest(req : HTTP::Request, res : HTTP::Server::Response, path : String) : Nil
         unless req.method == "POST"
           res.status = HTTP::Status::METHOD_NOT_ALLOWED
@@ -354,6 +358,8 @@ module QueryFlow
         end
       end
 
+      # Handles `POST /api/v1/write` Prometheus Remote-Write requests with optional
+      # Snappy decompression, auth, quotas, and pipeline/hub ingestion.
       private def handle_prom_remote_write(req : HTTP::Request, res : HTTP::Server::Response) : Nil
         unless req.method == "POST"
           res.status = HTTP::Status::METHOD_NOT_ALLOWED
@@ -421,12 +427,15 @@ module QueryFlow
         res.status = HTTP::Status::NO_CONTENT
       end
 
+      # Checks per-tenant event count quotas when `quota_enforcer` is configured.
       private def check_event_quota!(tenant_id : String, events : Int64) : Nil
         if (qe = @quota_enforcer) && events > 0_i64
           qe.check_ingest!(tenant_id, events: events)
         end
       end
 
+      # Validates `Content-Length` and reads the request body into a pooled off-GC
+      # buffer bounded by `max_body_bytes`, yielding a temporary `Bytes` slice.
       private def with_request_body(req : HTTP::Request, & : Bytes ->) : Nil
         if cl = req.content_length
           if @max_body_bytes > 0 && cl > @max_body_bytes
@@ -440,6 +449,7 @@ module QueryFlow
         end
       end
 
+      # Writes `Access-Control-Allow-*` headers onto `res` when `cors_allowed_origin` is set.
       private def apply_cors_headers(res : HTTP::Server::Response) : Nil
         if origin = @cors_allowed_origin
           res.headers["Access-Control-Allow-Origin"] = origin
@@ -449,6 +459,7 @@ module QueryFlow
         end
       end
 
+      # Serializes a `google.rpc.Status` error response in JSON or Protobuf format.
       private def write_rpc_error(
         res : HTTP::Server::Response,
         http_status : HTTP::Status,

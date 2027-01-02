@@ -19,12 +19,14 @@ module QueryFlow
     # :nodoc:
     @[Link("zstd", pkg_config: "libzstd")]
     lib LibZstd
+      # Input buffer descriptor (`ZSTD_inBuffer`) passed to streaming zstd decompression.
       struct InBuffer
         src : Void*
         size : LibC::SizeT
         pos : LibC::SizeT
       end
 
+      # Output buffer descriptor (`ZSTD_outBuffer`) passed to streaming zstd decompression.
       struct OutBuffer
         dst : Void*
         size : LibC::SizeT
@@ -566,6 +568,7 @@ module QueryFlow
       # Internal pooled zlib / zstd / snappy codec engines
       # ------------------------------------------------------------------
 
+      # Copies `slice` into a newly allocated, exact-sized GC-managed `Bytes` buffer.
       @[AlwaysInline]
       private def copy_to_gc_bytes(slice : Bytes) : Bytes
         return Bytes.empty if slice.empty?
@@ -574,6 +577,8 @@ module QueryFlow
         result
       end
 
+      # Checks out and resets a pooled native `LibZ::ZStream` configured for gzip inflate,
+      # or allocates and initializes a new one if the pool is empty.
       private def checkout_zlib_inflate : Pointer(LibZ::ZStream)
         ptr = @@zlib_inflate_mutex.synchronize { @@zlib_inflates.pop? }
         if ptr
@@ -595,6 +600,8 @@ module QueryFlow
         stream
       end
 
+      # Returns `stream` to the inflate pool when `reusable` and under capacity,
+      # otherwise finalizes and frees the native `LibZ::ZStream`.
       private def checkin_zlib_inflate(stream : Pointer(LibZ::ZStream), reusable : Bool) : Nil
         if reusable
           pooled = @@zlib_inflate_mutex.synchronize do
@@ -611,6 +618,8 @@ module QueryFlow
         LibC.free(stream.as(Void*))
       end
 
+      # Checks out and resets a pooled native `LibZ::ZStream` configured for gzip deflate,
+      # or allocates and initializes a new one if the pool is empty.
       private def checkout_zlib_deflate : Pointer(LibZ::ZStream)
         ptr = @@zlib_deflate_mutex.synchronize { @@zlib_deflates.pop? }
         if ptr
@@ -641,6 +650,8 @@ module QueryFlow
         stream
       end
 
+      # Returns `stream` to the deflate pool when `reusable` and under capacity,
+      # otherwise finalizes and frees the native `LibZ::ZStream`.
       private def checkin_zlib_deflate(stream : Pointer(LibZ::ZStream), reusable : Bool) : Nil
         if reusable
           pooled = @@zlib_deflate_mutex.synchronize do
@@ -657,6 +668,8 @@ module QueryFlow
         LibC.free(stream.as(Void*))
       end
 
+      # Streams gzip-compressed `bytes` into `buf` (supporting concatenated RFC 1952
+      # members) while enforcing `max_bytes` against zip bombs.
       private def decompress_gzip_into(bytes : Bytes, buf : NativeByteBuffer, max_bytes : Int64) : Nil
         stream = checkout_zlib_inflate
         reusable = false
@@ -723,6 +736,7 @@ module QueryFlow
         end
       end
 
+      # Compresses `bytes` into `buf` using a pooled native gzip deflate stream.
       private def compress_gzip_into(bytes : Bytes, buf : NativeByteBuffer) : Nil
         stream = checkout_zlib_deflate
         reusable = false
@@ -755,6 +769,7 @@ module QueryFlow
         end
       end
 
+      # Checks out and initializes a pooled `ZSTD_DStream` context, or creates one if empty.
       private def checkout_zstd_dstream : Void*
         dstream = @@zstd_dstream_mutex.synchronize { @@zstd_dstreams.pop? }
         unless dstream
@@ -769,6 +784,7 @@ module QueryFlow
         dstream
       end
 
+      # Returns `dstream` to the pool when `reusable` and under capacity, otherwise frees it.
       private def checkin_zstd_dstream(dstream : Void*, reusable : Bool) : Nil
         if reusable
           pooled = @@zstd_dstream_mutex.synchronize do
@@ -784,6 +800,8 @@ module QueryFlow
         LibZstd.free_dstream(dstream)
       end
 
+      # Streams Zstandard-compressed `bytes` into `buf` via `ZSTD_decompressStream`,
+      # enforcing `max_bytes` on every output chunk.
       private def decompress_zstd_into(bytes : Bytes, buf : NativeByteBuffer, max_bytes : Int64) : Nil
         dstream = checkout_zstd_dstream
         reusable = false
@@ -871,6 +889,8 @@ module QueryFlow
         end
       end
 
+      # Parses the leading Snappy varint uncompressed length header, enforcing
+      # `max_bytes`, and returns `{body_start_offset, uncompressed_length}`.
       private def parse_snappy_header(input : Bytes, max_bytes : Int64) : {Int32, Int32}
         pos = 0
         len = input.size
@@ -896,6 +916,8 @@ module QueryFlow
         {pos, uncompressed_len.to_i32}
       end
 
+      # Decodes Snappy literal and copy tags from `input[start_pos..]` into `dst`,
+      # verifying the final decompressed byte count matches `target`.
       private def decompress_snappy_body(input : Bytes, start_pos : Int32, dst : Bytes, target : Int32) : Nil
         pos = start_pos
         len = input.size
@@ -968,6 +990,8 @@ module QueryFlow
         end
       end
 
+      # Compresses `input` in raw Snappy block format into `io` using a 4096-entry
+      # off-GC LZ77 hash table.
       private def compress_snappy_into(input : Bytes, io : NativeByteBuffer) : Nil
         # Write uncompressed length as little-endian base-128 varint
         n = input.size.to_u64
@@ -1028,6 +1052,8 @@ module QueryFlow
         end
       end
 
+      # Executes a Snappy back-reference copy of `copy_len` bytes from `out_pos - offset`
+      # into `dst[out_pos]`, supporting overlapping run-length copies.
       @[AlwaysInline]
       private def apply_snappy_copy(dst : Bytes, out_pos : Int32, offset : Int32, copy_len : Int32, target : Int32) : Int32
         if offset <= 0 || offset > out_pos || out_pos + copy_len > target
@@ -1042,12 +1068,14 @@ module QueryFlow
         out_pos + copy_len
       end
 
+      # Computes a 12-bit multiplicative hash of the 4 bytes at `buf[pos, 4]` for Snappy LZ77 matching.
       @[AlwaysInline]
       private def snappy_hash4(buf : Bytes, pos : Int32) : Int32
         v = buf[pos].to_u32 | (buf[pos + 1].to_u32 << 8) | (buf[pos + 2].to_u32 << 16) | (buf[pos + 3].to_u32 << 24)
         ((v &* 0x1e35a7bd_u32) >> 20).to_i32 & 0xFFF
       end
 
+      # Writes a Snappy literal tag and raw literal byte slice `lit` into `io`.
       private def write_snappy_literal(io : NativeByteBuffer, lit : Bytes) : Nil
         n = lit.size
         return if n == 0
@@ -1071,6 +1099,7 @@ module QueryFlow
         io.write(lit)
       end
 
+      # Writes a Snappy copy-1 or copy-2 tag with `offset` and `length` into `io`.
       private def write_snappy_copy(io : NativeByteBuffer, offset : Int32, length : Int32) : Nil
         if length >= 4 && length <= 11 && offset < 2048
           tag = (1_u8 | (((length - 4) << 2).to_u8) | (((offset >> 8) << 5).to_u8))

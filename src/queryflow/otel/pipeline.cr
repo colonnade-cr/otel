@@ -241,6 +241,7 @@ module QueryFlow
         samples
       end
 
+      # Returns `true` if `key` (or its final dot-delimited segment) is in `config.redacted_keys`.
       private def key_sensitive?(key : String) : Bool
         low = key.downcase
         return true if @config.redacted_keys.includes?(low)
@@ -251,6 +252,7 @@ module QueryFlow
         false
       end
 
+      # Recursively walks a parsed `JSON::Any` value, replacing sensitive keys and regex matches.
       private def redact_json_any(val : JSON::Any) : JSON::Any
         case raw = val.raw
         when String
@@ -326,20 +328,31 @@ module QueryFlow
       # Composite key `{tenant_id, trace_id}` isolating buffered traces per tenant.
       alias TraceKey = {String, String}
 
+      # Internal per-trace span assembly buffer tracking error status and duration bounds.
       private class TraceBuffer
+        # Owning tenant identifier for this trace.
         getter tenant_id : String
+        # Trace identifier grouping buffered spans.
         getter trace_id : String
+        # Wall-clock timestamp when the first span of this trace arrived.
         getter first_seen : Time
+        # Accumulated spans belonging to this trace.
         getter spans : Array(OtelSpan)
+        # Whether any buffered span reported `status_code == 2` (error).
         property has_error : Bool = false
+        # Earliest non-zero span start timestamp observed in nanoseconds.
         property min_start_ns : Int64 = Int64::MAX
+        # Latest span end timestamp observed in nanoseconds.
         property max_end_ns : Int64 = 0_i64
+        # Maximum individual span duration observed in nanoseconds.
         property max_span_duration_ns : Int64 = 0_i64
 
+        # Creates a new `TraceBuffer` for `{tenant_id, trace_id}` first observed at `first_seen`.
         def initialize(@tenant_id : String, @trace_id : String, @first_seen : Time)
           @spans = [] of OtelSpan
         end
 
+        # Appends `span` to the buffer and updates error and latency tracking bounds.
         def add(span : OtelSpan) : Nil
           @spans << span
           @has_error = true if span.status_code == 2
@@ -348,6 +361,8 @@ module QueryFlow
           @max_span_duration_ns = span.duration_ns if span.duration_ns > @max_span_duration_ns
         end
 
+        # Returns the effective trace duration in nanoseconds (maximum of end-to-end span
+        # envelope and longest single span).
         def effective_duration_ns : Int64
           trace_dur = (@max_end_ns > @min_start_ns && @min_start_ns < Int64::MAX) ? (@max_end_ns - @min_start_ns) : 0_i64
           Math.max(trace_dur, @max_span_duration_ns)
@@ -486,6 +501,7 @@ module QueryFlow
         end
       end
 
+      # Evicts and decides the oldest buffered trace belonging to `tenant`, returning `true` if one was evicted.
       private def evict_oldest_for_tenant_unlocked(tenant : String, emitted : Array(OtelSpan)) : Bool
         tq = @tenant_queues[tenant]?
         return false unless tq
@@ -500,6 +516,7 @@ module QueryFlow
         false
       end
 
+      # Returns the tenant currently holding the most buffered traces (or `fallback` if none).
       private def largest_tenant_unlocked(fallback : String) : String?
         best_tenant : String? = nil
         best_count = 0
@@ -512,6 +529,7 @@ module QueryFlow
         best_tenant || (@tenant_counts.has_key?(fallback) ? fallback : nil)
       end
 
+      # Removes the trace buffer for `key`, updates per-tenant counts, and evaluates its sampling decision.
       private def remove_buffer_unlocked(key : TraceKey, emitted : Array(OtelSpan)) : Nil
         if buf = @buffers.delete(key)
           tenant = key[0]
@@ -527,6 +545,7 @@ module QueryFlow
         end
       end
 
+      # Applies `#keep_trace?` to `buf`, updating kept/dropped counters and appending kept spans to `emitted`.
       private def decide_and_collect(buf : TraceBuffer, emitted : Array(OtelSpan)) : Nil
         if keep_trace?(buf)
           @kept_traces.add(1_i64)
@@ -536,6 +555,7 @@ module QueryFlow
         end
       end
 
+      # Evaluates error, latency threshold, and deterministic SHA-256 hash-based sampling rules for `buf`.
       private def keep_trace?(buf : TraceBuffer) : Bool
         return true if @config.keep_errors? && buf.has_error
         return true if @config.latency_threshold_ns > 0_i64 && buf.effective_duration_ns >= @config.latency_threshold_ns
