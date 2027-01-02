@@ -144,10 +144,12 @@ module QueryFlow
         end
       end
 
+      # Escapes backslashes, double quotes, and newlines for Prometheus label values.
       private def escape_label(value : String) : String
         value.gsub('\\', "\\\\").gsub('"', "\\\"").gsub('\n', "\\n")
       end
 
+      # Formats a 64-bit floating-point metric value in compact Prometheus text notation.
       private def format_float(val : Float64) : String
         sprintf("%.9g", val)
       end

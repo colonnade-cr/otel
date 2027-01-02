@@ -41,6 +41,7 @@ module QueryFlow
         PREFIXES.any? { |p| key.starts_with?(p) }
       end
 
+      # Parses a JSON attributes object `raw` and inserts recognized SemConv keys into `out_hash`.
       private def collect_from_json(raw : String, out_hash : Hash(String, JSON::Any)) : Nil
         return if raw.empty? || raw == "{}"
         parsed = JSON.parse(raw)
@@ -92,6 +93,7 @@ module QueryFlow
         IO::ByteFormat::BigEndian.decode(UInt64, bytes[0, 8])
       end
 
+      # Feeds sorted `key=json_value` pairs from `raw` into `digest` for deterministic hashing.
       private def canonicalize_json_into(raw : String, digest : Digest::SHA256) : Nil
         return if raw.empty? || raw == "{}"
         parsed = JSON.parse(raw)
@@ -1108,25 +1110,42 @@ module QueryFlow
 
       # Pooled per-encode scratch state for zero-sub-allocation OTLP trace encoding.
       private class TraceEncodeScratch
-        DEFAULT_FW_CAP       =   262_144
-        MAX_RETAINED_FW_CAP  = 2_097_152
-        MAX_RETAINED_STR_CAP =    65_536
-        MAX_POOLED_SCRATCHES =        16
-        ATTR_CACHE_SIZE      =       128
-        ATTR_CACHE_MASK      = ATTR_CACHE_SIZE - 1
-        MAX_CACHED_ATTR_LEN  =    512
+        # Default initial native byte capacity for the protobuf `FastWriter` (256 KiB).
+        DEFAULT_FW_CAP = 262_144
+        # Maximum retained `FastWriter` buffer capacity (2 MiB); larger buffers are freed on reset.
+        MAX_RETAINED_FW_CAP = 2_097_152
+        # Maximum retained string-unescape buffer capacity (64 KiB) before reallocating on reset.
+        MAX_RETAINED_STR_CAP = 65_536
+        # Maximum number of `TraceEncodeScratch` instances kept in the shared pool.
+        MAX_POOLED_SCRATCHES = 16
+        # Number of direct-mapped slots in the per-encode encoded-attributes cache (power of two).
+        ATTR_CACHE_SIZE = 128
+        # Bitmask (`ATTR_CACHE_SIZE - 1`) for fast modulo indexing into the attribute cache.
+        ATTR_CACHE_MASK = ATTR_CACHE_SIZE - 1
+        # Maximum encoded byte length eligible for caching in `attr_arena`.
+        MAX_CACHED_ATTR_LEN = 512
+        # Maximum byte capacity of `attr_arena` for caching encoded span attribute blobs (64 KiB).
         MAX_ATTR_ARENA_BYTES = 65_536
 
         @fw : ::Protobuf::FastWriter
+        # Reusable off-GC buffer for unescaping JSON string literals during attribute encoding.
         getter unescape_buf : NativeByteBuffer
+        # Reusable off-GC arena storing pre-encoded protobuf attribute byte sequences.
         getter attr_arena : NativeByteBuffer
+        # Direct-mapped cache keys storing the source `attributes_json` string per slot.
         getter attr_cache_keys : Slice(String?)
+        # Byte offsets into `attr_arena` corresponding to each `attr_cache_keys` slot.
         getter attr_cache_offs : Slice(Int32)
+        # Encoded byte lengths in `attr_arena` corresponding to each `attr_cache_keys` slot.
         getter attr_cache_lens : Slice(Int32)
+        # Scratch array tracking contiguous service-name runs during trace encoding.
         getter run_services : Array(String)
+        # Scratch array of start indices for each contiguous service run in `spans`.
         getter run_starts : Array(Int32)
+        # Scratch array of exclusive end indices for each contiguous service run in `spans`.
         getter run_ends : Array(Int32)
 
+        # Allocates a new `TraceEncodeScratch` with native off-GC buffers and empty caches.
         def initialize
           @fw = ::Protobuf::FastWriter.new_native(DEFAULT_FW_CAP)
           @unescape_buf = NativeByteBuffer.new(256)
@@ -1139,20 +1158,24 @@ module QueryFlow
           @run_ends = Array(Int32).new(8)
         end
 
+        # Frees the native `FastWriter` buffer when this scratch instance is garbage-collected.
         def finalize
           @fw.free
         end
 
+        # Returns a lightweight pointer reference to the internal native `FastWriter`.
         @[AlwaysInline]
         def writer_ref : ::Protobuf::FastWriterRef
           ::Protobuf::FastWriterRef.new(pointerof(@fw))
         end
 
+        # Copies the encoded protobuf bytes from the native `FastWriter` into a GC `Bytes`.
         @[AlwaysInline]
         def to_gc_bytes : Bytes
           @fw.to_gc_bytes
         end
 
+        # Clears all buffers, caches, and run arrays, shrinking any oversized native allocations.
         def reset : Nil
           if @fw.cap > MAX_RETAINED_FW_CAP
             @fw.free
@@ -1178,6 +1201,7 @@ module QueryFlow
           @run_ends.clear
         end
 
+        # Computes a direct-mapped cache slot index in `0...ATTR_CACHE_SIZE` for `str`.
         @[AlwaysInline]
         def attr_cache_slot(str : String) : Int32
           len = str.bytesize
@@ -1202,6 +1226,7 @@ module QueryFlow
       @@encode_scratch_mutex = Sync::Mutex.new
       @@encode_scratch_pool = Array(TraceEncodeScratch).new(TraceEncodeScratch::MAX_POOLED_SCRATCHES)
 
+      # Checks out a pooled `TraceEncodeScratch`, yields it to the block, and resets/returns it in `ensure`.
       private def with_encode_scratch(& : TraceEncodeScratch -> T) : T forall T
         scratch = @@encode_scratch_mutex.synchronize { @@encode_scratch_pool.pop? } || TraceEncodeScratch.new
         begin
@@ -1220,23 +1245,39 @@ module QueryFlow
       # `decode_logs`, and `decode_metrics` calls (checked out exclusively per call
       # and cleared before return so no request strings or input slices are retained).
       private class TraceDecodeScratch
-        CACHE_SIZE           = 64
-        CACHE_MASK           = CACHE_SIZE - 1
-        MAX_RETAINED_IO_CAP  = 65_536
-        MAX_RETAINED_SLICES  =   4096
-        MAX_POOLED_SCRATCHES =     16
+        # Number of direct-mapped slots in the per-decode string interning caches (power of two).
+        CACHE_SIZE = 64
+        # Bitmask (`CACHE_SIZE - 1`) for fast modulo indexing into `name_cache` and `attr_cache`.
+        CACHE_MASK = CACHE_SIZE - 1
+        # Maximum retained off-GC attribute scratch buffer capacity (64 KiB).
+        MAX_RETAINED_IO_CAP = 65_536
+        # Maximum retained slice-array length before replacing with a fresh small array on reset.
+        MAX_RETAINED_SLICES = 4096
+        # Maximum number of `TraceDecodeScratch` instances retained in the shared pool.
+        MAX_POOLED_SCRATCHES = 16
 
+        # Primary off-GC buffer used to assemble JSON attributes for top-level records.
         getter attr_io : NativeByteBuffer
+        # Secondary off-GC buffer used to assemble JSON for nested resources, scopes, events, and links.
         getter sub_attr_io : NativeByteBuffer
+        # Scratch array holding raw `Scope*` protobuf sub-message slices.
         getter scope_slices : Array(Bytes)
+        # Scratch array holding raw span, log, or metric protobuf sub-message slices.
         getter item_slices : Array(Bytes)
+        # Scratch array holding raw metric datapoint protobuf sub-message slices.
         getter dp_slices : Array(Bytes)
+        # Direct-mapped string interning cache for repeated span, metric, and event names.
         getter name_cache : Slice(String?)
+        # Direct-mapped string interning cache for repeated serialized JSON attribute objects.
         getter attr_cache : Slice(String?)
+        # Cached raw 16-byte trace ID from the most recently decoded span/log/exemplar.
         property last_trace_raw : StaticArray(UInt8, 16)
+        # Byte length of `last_trace_raw` (`16` when valid, `-1` when empty).
         property last_trace_len : Int32
+        # Cached 32-character hex string corresponding to `last_trace_raw`.
         property last_trace_hex : String
 
+        # Allocates a new `TraceDecodeScratch` with native off-GC buffers and empty intern caches.
         def initialize
           @attr_io = NativeByteBuffer.new(256)
           @sub_attr_io = NativeByteBuffer.new(128)
@@ -1250,6 +1291,7 @@ module QueryFlow
           @last_trace_hex = ""
         end
 
+        # Clears all buffers, slice arrays, and string caches so no request memory is retained.
         def reset : Nil
           if @attr_io.capacity > MAX_RETAINED_IO_CAP
             @attr_io.free
@@ -1284,17 +1326,20 @@ module QueryFlow
           @last_trace_hex = ""
         end
 
+        # Interns a UTF-8 name `slice` via `name_cache` to avoid duplicate string allocations.
         @[AlwaysInline]
         def intern_name(slice : Bytes) : String
           return "" if slice.empty?
           intern_into(@name_cache, slice)
         end
 
+        # Interns a serialized JSON attributes `slice` via `attr_cache`.
         @[AlwaysInline]
         def intern_attr(slice : Bytes) : String
           intern_into(@attr_cache, slice)
         end
 
+        # Converts raw trace ID `slice` to lowercase hex, reusing `last_trace_hex` on consecutive matches.
         @[AlwaysInline]
         def hex_trace_id(slice : Bytes) : String
           len = slice.size
@@ -1312,6 +1357,7 @@ module QueryFlow
           hex
         end
 
+        # Looks up or inserts `slice` in the direct-mapped string `cache`.
         @[AlwaysInline]
         private def intern_into(cache : Slice(String?), slice : Bytes) : String
           len = slice.size
@@ -1364,6 +1410,7 @@ module QueryFlow
       @@decode_scratch_mutex = Sync::Mutex.new
       @@decode_scratch_pool = Array(TraceDecodeScratch).new(TraceDecodeScratch::MAX_POOLED_SCRATCHES)
 
+      # Checks out a pooled `TraceDecodeScratch`, yields it to the block, and resets/returns it in `ensure`.
       private def with_decode_scratch(& : TraceDecodeScratch -> T) : T forall T
         scratch = @@decode_scratch_mutex.synchronize { @@decode_scratch_pool.pop? } || TraceDecodeScratch.new
         begin
@@ -1584,12 +1631,14 @@ module QueryFlow
         kvs.empty? ? nil : ::OTLP::Resource.new(attributes: kvs)
       end
 
+      # Builds an `::OTLP::InstrumentationScope` from `name`, `version`, and `attrs_json`, or `nil` if all empty.
       private def build_otlp_scope(name : String, version : String, attrs_json : String = "{}") : ::OTLP::InstrumentationScope?
         kvs = json_attrs_to_otlp_kvs(attrs_json)
         return nil if name.empty? && version.empty? && kvs.empty?
         ::OTLP::InstrumentationScope.new(name: name, version: version, attributes: kvs)
       end
 
+      # Converts `::OTLP::Exemplar` structs into canonical `OtelExemplar` values.
       private def convert_otlp_exemplars(exemplars : Array(::OTLP::Exemplar)) : Array(OtelExemplar)
         return EMPTY_EXEMPLARS if exemplars.empty?
         exemplars.map do |ex|
@@ -1603,6 +1652,7 @@ module QueryFlow
         end
       end
 
+      # Converts canonical `OtelExemplar` values into `::OTLP::Exemplar` protobuf structs.
       private def build_otlp_exemplars(exemplars : Array(OtelExemplar)) : Array(::OTLP::Exemplar)
         return [] of ::OTLP::Exemplar if exemplars.empty?
         exemplars.map do |ex|
@@ -1616,6 +1666,7 @@ module QueryFlow
         end
       end
 
+      # Converts a gauge or sum `OtelMetricPoint` into an `::OTLP::NumberDataPoint`.
       private def build_otlp_number_dp(pt : OtelMetricPoint) : ::OTLP::NumberDataPoint
         ::OTLP::NumberDataPoint.new(
           attributes: json_attrs_to_otlp_kvs(pt.attributes_json),
@@ -1627,6 +1678,7 @@ module QueryFlow
         )
       end
 
+      # Converts a histogram `OtelMetricPoint` into an `::OTLP::HistogramDataPoint`.
       private def build_otlp_histogram_dp(pt : OtelMetricPoint) : ::OTLP::HistogramDataPoint
         ::OTLP::HistogramDataPoint.new(
           attributes: json_attrs_to_otlp_kvs(pt.attributes_json),
@@ -1643,6 +1695,7 @@ module QueryFlow
         )
       end
 
+      # Converts an exponential histogram `OtelMetricPoint` into an `::OTLP::ExponentialHistogramDataPoint`.
       private def build_otlp_exp_histogram_dp(pt : OtelMetricPoint) : ::OTLP::ExponentialHistogramDataPoint
         ::OTLP::ExponentialHistogramDataPoint.new(
           attributes: json_attrs_to_otlp_kvs(pt.attributes_json),
@@ -1662,6 +1715,7 @@ module QueryFlow
         )
       end
 
+      # Converts a summary `OtelMetricPoint` into an `::OTLP::SummaryDataPoint`.
       private def build_otlp_summary_dp(pt : OtelMetricPoint) : ::OTLP::SummaryDataPoint
         ::OTLP::SummaryDataPoint.new(
           attributes: json_attrs_to_otlp_kvs(pt.attributes_json),
@@ -1953,6 +2007,7 @@ module QueryFlow
       # Private Protobuf Helpers
       # ------------------------------------------------------------------
 
+      # Groups `items` by the service name returned by `block`.
       private def group_by_service(items : Array(T), &block : T -> String) : Hash(String, Array(T)) forall T
         grouped = {} of String => Array(T)
         items.each do |item|
@@ -1967,12 +2022,14 @@ module QueryFlow
         grouped
       end
 
+      # Returns `true` if ASCII byte `b` is a valid hexadecimal digit (`0-9`, `a-f`, `A-F`).
       private def hex_digit?(b : UInt8) : Bool
         (b >= '0'.ord && b <= '9'.ord) ||
           (b >= 'a'.ord && b <= 'f'.ord) ||
           (b >= 'A'.ord && b <= 'F'.ord)
       end
 
+      # Fast-path extraction of a string value from a raw protobuf `AnyValue` slice.
       private def extract_any_value_string_fast(val_slice : Bytes) : String
         return "" if val_slice.empty?
         vc = ::Protobuf::SliceReader.new(val_slice)
@@ -1989,6 +2046,7 @@ module QueryFlow
         ""
       end
 
+      # Zero-DOM decoder for an OTLP `Resource` message returning `{service_name, attributes_json}`.
       private def decode_resource_fast(bytes : Bytes, scratch : TraceDecodeScratch) : {String, String}
         service_name = ""
         attr_io = scratch.sub_attr_io
@@ -2049,6 +2107,7 @@ module QueryFlow
         {service_name, attrs_json}
       end
 
+      # Zero-DOM decoder for an OTLP `InstrumentationScope` message returning `{name, version, attributes_json}`.
       private def decode_scope_fast(bytes : Bytes, scratch : TraceDecodeScratch) : {String, String, String}
         name = ""
         version = ""
@@ -2081,6 +2140,7 @@ module QueryFlow
         {name, version, attrs_json}
       end
 
+      # Decodes a `ResourceLogs` protobuf slice and appends flattened `OtelLogRecord`s to `out_records`.
       private def decode_resource_logs_fast(
         bytes : Bytes,
         out_records : Array(OtelLogRecord),
@@ -2132,6 +2192,7 @@ module QueryFlow
         end
       end
 
+      # Decodes a single OTLP `LogRecord` protobuf slice into an `OtelLogRecord` using `scratch`.
       private def decode_log_record_fast(
         bytes : Bytes,
         service_name : String,
@@ -2238,6 +2299,7 @@ module QueryFlow
         )
       end
 
+      # Decodes a `ResourceMetrics` protobuf slice and appends flattened `OtelMetricPoint`s to `out_points`.
       private def decode_resource_metrics_fast(
         bytes : Bytes,
         out_points : Array(OtelMetricPoint),
@@ -2291,6 +2353,7 @@ module QueryFlow
         end
       end
 
+      # Decodes a single OTLP `Metric` protobuf slice and dispatches to its datapoint container decoder.
       private def decode_metric_fast(
         bytes : Bytes,
         service_name : String,
@@ -2359,6 +2422,7 @@ module QueryFlow
         end
       end
 
+      # Decodes a single OTLP metric `Exemplar` protobuf slice into an `OtelExemplar`.
       private def decode_exemplar_fast(bytes : Bytes, scratch : TraceDecodeScratch) : OtelExemplar
         time_ns = 0_i64
         val = 0.0
@@ -2405,6 +2469,7 @@ module QueryFlow
         )
       end
 
+      # Decodes an OTLP `Gauge` or `Sum` datapoint container and appends `OtelMetricPoint`s to `out_points`.
       private def decode_data_point_container_fast(
         bytes : Bytes,
         service_name : String,
@@ -2448,6 +2513,7 @@ module QueryFlow
         end
       end
 
+      # Decodes a single OTLP `NumberDataPoint` protobuf slice into an `OtelMetricPoint`.
       private def decode_number_data_point_fast(
         bytes : Bytes,
         service_name : String,
@@ -2529,6 +2595,7 @@ module QueryFlow
         )
       end
 
+      # Decodes an OTLP `Histogram` container and appends histogram `OtelMetricPoint`s to `out_points`.
       private def decode_histogram_container_fast(
         bytes : Bytes,
         service_name : String,
@@ -2649,6 +2716,7 @@ module QueryFlow
         end
       end
 
+      # Decodes an `ExponentialHistogramDataPoint.Buckets` slice into `{offset, bucket_counts}`.
       private def decode_exp_histogram_buckets_fast(bytes : Bytes) : {Int32, Array(UInt64)}
         offset = 0
         counts = [] of UInt64
@@ -2672,6 +2740,7 @@ module QueryFlow
         {offset, counts}
       end
 
+      # Decodes an OTLP `ExponentialHistogram` container and appends `OtelMetricPoint`s to `out_points`.
       private def decode_exp_histogram_container_fast(
         bytes : Bytes,
         service_name : String,
@@ -2795,6 +2864,7 @@ module QueryFlow
         end
       end
 
+      # Decodes an OTLP `Summary` container and appends summary `OtelMetricPoint`s to `out_points`.
       private def decode_summary_container_fast(
         bytes : Bytes,
         service_name : String,
@@ -2901,6 +2971,7 @@ module QueryFlow
       # Private Protobuf Helpers: Traces
       # ------------------------------------------------------------------
 
+      # Encodes `spans` grouped by `service_name` into `ExportTraceServiceRequest` wire bytes via `w`.
       private def encode_traces_into(
         w : ::Protobuf::FastWriterRef,
         spans : Array(OtelSpan),
@@ -2977,6 +3048,7 @@ module QueryFlow
         end
       end
 
+      # Encodes a contiguous slice `spans_ptr[start_idx...end_idx]` as a single `ResourceSpans` message.
       private def encode_resource_spans_range(
         w : ::Protobuf::FastWriterRef,
         service_name : String,
@@ -3010,6 +3082,7 @@ module QueryFlow
         end
       end
 
+      # Encodes non-contiguous `indices` of `spans_ptr` sharing `service_name` as a single `ResourceSpans` message.
       private def encode_resource_spans_indices(
         w : ::Protobuf::FastWriterRef,
         service_name : String,
@@ -3039,6 +3112,7 @@ module QueryFlow
         end
       end
 
+      # Encodes an OTLP `Resource` protobuf message directly from `service_name` and `resource_attrs_json`.
       private def encode_resource_fast(
         w : ::Protobuf::FastWriterRef,
         service_name : String,
@@ -3053,6 +3127,7 @@ module QueryFlow
         end
       end
 
+      # Encodes an OTLP `InstrumentationScope` protobuf message directly via `w`.
       private def encode_scope_fast(
         w : ::Protobuf::FastWriterRef,
         name : String,
@@ -3068,6 +3143,7 @@ module QueryFlow
         end
       end
 
+      # Encodes a single `OtelSpan` pointed to by `sp` directly into `w` with zero intermediate allocations.
       @[AlwaysInline]
       private def encode_span_fast(
         w : ::Protobuf::FastWriterRef,
@@ -3149,6 +3225,7 @@ module QueryFlow
         w.write_fixed32_field(16, flags) if flags > 0_u32
       end
 
+      # Decodes a hex string `hex` directly into a protobuf length-delimited `bytes` field in `w`.
       @[AlwaysInline]
       private def write_hex_bytes_field(
         w : ::Protobuf::FastWriterRef,
@@ -3207,6 +3284,7 @@ module QueryFlow
         end
       end
 
+      # Encodes `attrs_json` as repeated OTLP `KeyValue` fields, caching encoded bytes in `scratch.attr_arena`.
       @[AlwaysInline]
       private def encode_span_attributes_cached(
         w : ::Protobuf::FastWriterRef,
@@ -3241,6 +3319,7 @@ module QueryFlow
         end
       end
 
+      # Writes a single string-valued OTLP `KeyValue` protobuf field directly from raw key/value pointers.
       @[AlwaysInline]
       private def write_kv_string_fast(
         w : ::Protobuf::FastWriterRef,
@@ -3271,6 +3350,7 @@ module QueryFlow
         w.write_raw_ptr(v_ptr, v_len) if v_len > 0
       end
 
+      # Advances `pos` past ASCII JSON whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`).
       @[AlwaysInline]
       private def skip_json_ws(ptr : Pointer(UInt8), len : Int32, pos : Int32) : Int32
         while pos < len
@@ -3281,6 +3361,7 @@ module QueryFlow
         pos
       end
 
+      # Scans a JSON string token starting at `pos`, returning `{bytes_ptr, bytes_len, next_pos, ok}`.
       @[AlwaysInline]
       private def scan_json_string(
         ptr : Pointer(UInt8),
@@ -3305,6 +3386,7 @@ module QueryFlow
         {Pointer(UInt8).null, 0, pos, false}
       end
 
+      # Slow path for `#scan_json_string` handling backslash escapes and `\uXXXX` surrogate pairs into `unescape_buf`.
       @[NoInline]
       private def scan_json_string_escaped(
         ptr : Pointer(UInt8),
@@ -3365,6 +3447,7 @@ module QueryFlow
         {Pointer(UInt8).null, 0, pos, false}
       end
 
+      # Parses 4 hexadecimal ASCII bytes at `ptr` into a 16-bit integer, or `-1` if invalid.
       @[AlwaysInline]
       private def parse_hex4(ptr : Pointer(UInt8)) : Int32
         lut = HEX_NIBBLE_LUT.to_unsafe
@@ -3376,6 +3459,7 @@ module QueryFlow
         (h0.to_i32 << 12) | (h1.to_i32 << 8) | (h2.to_i32 << 4) | h3.to_i32
       end
 
+      # Encodes Unicode codepoint `cp` as UTF-8 bytes into `buf`.
       @[AlwaysInline]
       private def append_utf8_codepoint(cp : Int32, buf : NativeByteBuffer) : Nil
         if cp < 0x80
@@ -3471,6 +3555,7 @@ module QueryFlow
         has_svc
       end
 
+      # Encodes one JSON object member (`k_ptr[0, k_len]` + value at `pos`) as an OTLP `KeyValue` field.
       @[AlwaysInline]
       private def encode_json_kv_entry_fast(
         w : ::Protobuf::FastWriterRef,
@@ -3501,6 +3586,7 @@ module QueryFlow
         {next_pos, ok}
       end
 
+      # Streaming encoder translating a JSON value at `ptr[pos]` directly into an OTLP `AnyValue` protobuf field.
       private def encode_json_any_value_fast(
         w : ::Protobuf::FastWriterRef,
         field_num : Int32,
@@ -3707,6 +3793,7 @@ module QueryFlow
         end
       end
 
+      # Decodes a `ResourceSpans` protobuf slice and appends flattened `OtelSpan`s to `out_spans`.
       private def decode_resource_spans_fast(
         bytes : Bytes,
         out_spans : Array(OtelSpan),
@@ -3759,6 +3846,7 @@ module QueryFlow
         end
       end
 
+      # Decodes a single OTLP `Span` protobuf slice into an `OtelSpan` using `scratch`.
       private def decode_span_fast(
         bytes : Bytes,
         service_name : String,
@@ -3873,6 +3961,7 @@ module QueryFlow
         )
       end
 
+      # Writes `slice` as a JSON-quoted string to `io`, escaping only when control chars, `"`, or `\` appear.
       @[AlwaysInline]
       private def append_json_string_bytes(slice : Bytes, io : IO) : Nil
         ptr = slice.to_unsafe
@@ -3897,6 +3986,7 @@ module QueryFlow
         end
       end
 
+      # Decodes an OTLP `KeyValue` protobuf slice and appends `"key":value` JSON directly to `io`.
       private def append_kv_json(bytes : Bytes, io : IO, need_comma : Bool) : Bool
         key_slice = Bytes.empty
         val_slice = Bytes.empty
@@ -3929,6 +4019,7 @@ module QueryFlow
         true
       end
 
+      # Decodes an OTLP `AnyValue` protobuf slice and writes its JSON representation directly to `io`.
       private def append_any_value_json(bytes : Bytes, io : IO) : Nil
         if bytes.empty?
           io.write(%("").to_slice)
@@ -4013,6 +4104,7 @@ module QueryFlow
         io.write(%("").to_slice) unless written
       end
 
+      # Writes the base-10 ASCII representation of `v` directly to `io` without heap allocation.
       @[AlwaysInline]
       private def write_i64_ascii(v : Int64, io : IO) : Nil
         if v == 0_i64
@@ -4035,6 +4127,7 @@ module QueryFlow
         io.write(Bytes.new(buf.to_unsafe + idx, 24 - idx))
       end
 
+      # Decodes an OTLP `Span.Event` protobuf slice into an `OtelSpanEvent` using `scratch`.
       private def decode_span_event_fast(bytes : Bytes, scratch : TraceDecodeScratch) : OtelSpanEvent
         time_ns = 0_i64
         name = ""
@@ -4068,6 +4161,7 @@ module QueryFlow
         OtelSpanEvent.new(time_ns, name, attrs_json, dropped)
       end
 
+      # Decodes an OTLP `Span.Link` protobuf slice into an `OtelSpanLink` using `scratch`.
       private def decode_span_link_fast(bytes : Bytes, scratch : TraceDecodeScratch) : OtelSpanLink
         trace_id = ""
         span_id = ""
@@ -4109,6 +4203,7 @@ module QueryFlow
       # Private OTLP/JSON Helpers
       # ------------------------------------------------------------------
 
+      # Parses an OTLP/JSON `AnyValue` object into `{kind, json_value}`.
       private def parse_any_value_typed_json(node : JSON::Any?) : {String, JSON::Any}
         return {"empty", JSON::Any.new("")} unless node
         raw = node.raw

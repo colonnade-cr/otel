@@ -268,6 +268,7 @@ module QueryFlow
         compress ? Compression.compress_snappy(raw) : raw
       end
 
+      # Decodes a single `prometheus.TimeSeries` protobuf message into a `PromTimeSeries`.
       private def decode_time_series(bytes : Bytes) : PromTimeSeries
         labels = {} of String => String
         samples = [] of PromSample
@@ -349,6 +350,7 @@ module QueryFlow
         PromTimeSeries.new(labels, samples, exemplars)
       end
 
+      # Decodes a `prometheus.MetricMetadata` protobuf message into `{metric_family_name, MetricMeta}`.
       private def decode_metadata(bytes : Bytes) : {String, MetricMeta}
         mtype = "gauge"
         family = ""

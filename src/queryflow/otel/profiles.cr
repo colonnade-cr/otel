@@ -315,6 +315,7 @@ module QueryFlow
         end
       end
 
+      # Decodes an uncompressed `perftools.profiles.Profile` protobuf payload into `OtelProfileSample`s.
       private def decode_pprof_raw(
         raw : Bytes,
         service_name : String,
@@ -578,6 +579,7 @@ module QueryFlow
       # Private OTLP <-> Flattened Row Conversion Helpers
       # ------------------------------------------------------------------
 
+      # Flattens a decoded `::OTLP::ProfilesData` hierarchy into tabular `OtelProfileSample` rows.
       private def flatten_otlp_profiles(data : ::OTLP::ProfilesData, tenant_id : String) : Array(OtelProfileSample)
         samples = [] of OtelProfileSample
         dict = convert_dictionary(data.dictionary)
@@ -643,6 +645,7 @@ module QueryFlow
         samples
       end
 
+      # Converts an `::OTLP::ProfilesDictionary` into the QueryFlow `ProfilesDictionary` representation.
       private def convert_dictionary(d : ::OTLP::ProfilesDictionary) : ProfilesDictionary
         strings = d.string_table
         mappings = d.mapping_table.map do |m|
@@ -674,6 +677,7 @@ module QueryFlow
         ProfilesDictionary.new(mappings, locations, functions, links, strings, attrs, stacks)
       end
 
+      # Packs `OtelProfileSample` rows into a dictionary-encoded `::OTLP::ProfilesData` structure.
       private def build_otlp_profiles_data(samples : Array(OtelProfileSample)) : ::OTLP::ProfilesData
         string_table = [""]
         string_idx = {"" => 0}
@@ -824,6 +828,7 @@ module QueryFlow
         ::OTLP::ProfilesData.new(resource_profiles, dict)
       end
 
+      # Resolves `loc_indices` against `dict` into a folded `";"`-delimited stack string and frames JSON array.
       private def resolve_otlp_stack(loc_indices : Array(Int32), dict : ProfilesDictionary) : {String, String}
         names = [] of String
         frames = [] of JSON::Any
@@ -858,6 +863,7 @@ module QueryFlow
         {names.join(';'), frames.to_json}
       end
 
+      # Decodes a `pprof` `ValueType` message into `{type_string_idx, unit_string_idx}`.
       private def decode_pprof_value_type(bytes : Bytes) : {Int64, Int64}
         t = 0_i64
         u = 0_i64
@@ -872,6 +878,7 @@ module QueryFlow
         {t, u}
       end
 
+      # Decodes a `pprof` `Mapping` message into `{id, memory_start, memory_limit, file_offset, filename_idx}`.
       private def decode_pprof_mapping(bytes : Bytes) : {UInt64, UInt64, UInt64, UInt64, Int64}
         id = 0_u64
         ms = 0_u64
@@ -892,6 +899,7 @@ module QueryFlow
         {id, ms, ml, fo, fi}
       end
 
+      # Decodes a `pprof` `Location` message into `{id, mapping_id, address, lines}`.
       private def decode_pprof_location(bytes : Bytes) : {UInt64, UInt64, UInt64, Array({UInt64, Int64})}
         id = 0_u64
         mid = 0_u64
@@ -922,6 +930,7 @@ module QueryFlow
         {id, mid, addr, lines}
       end
 
+      # Decodes a `pprof` `Function` message into `{id, name_idx, system_name_idx, filename_idx, start_line}`.
       private def decode_pprof_function(bytes : Bytes) : {UInt64, Int64, Int64, Int64, Int64}
         id = 0_u64
         ni = 0_i64

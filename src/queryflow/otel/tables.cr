@@ -723,6 +723,7 @@ module QueryFlow
         close
       end
 
+      # Yields each of the four signal channels (logs, metrics, traces, profiles).
       private def each_channel(& : Channel(StreamMessage) ->) : Nil
         yield @logs_channel
         yield @metrics_channel
@@ -730,6 +731,8 @@ module QueryFlow
         yield @profiles_channel
       end
 
+      # Sends `batch` onto `ch`, releasing its off-GC memory and returning `false`
+      # if the hub is already finished or closed.
       private def send_batch(ch : Channel(StreamMessage), batch : Arrow::RecordBatch) : Bool
         if @finished.get || @closed.get
           batch.release
@@ -745,6 +748,7 @@ module QueryFlow
         end
       end
 
+      # Drains any remaining queued messages from `ch` and releases off-GC `RecordBatch` buffers.
       private def drain_channel(ch : Channel(StreamMessage)) : Nil
         while (queued = ch.receive?)
           queued.release if queued.is_a?(Arrow::RecordBatch)

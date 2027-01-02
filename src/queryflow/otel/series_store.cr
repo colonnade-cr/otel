@@ -87,6 +87,7 @@ module QueryFlow
         result
       end
 
+      # Parses a JSON attributes object `raw` and merges its stringified key-value pairs into `target`.
       private def self.merge_json_labels(raw : String, target : Hash(String, String)) : Nil
         return if raw.empty? || raw == "{}"
         if h = JSON.parse(raw).as_h?
@@ -113,12 +114,18 @@ module QueryFlow
     class SeriesStore
       include TableProvider
 
+      # Per-tenant inverted index and metadata container for active metric series.
       private class TenantBucket
+        # Active series entries keyed by 64-bit `series_id`.
         getter entries = {} of UInt64 => SeriesEntry
+        # Inverted postings index mapping `{label_name, label_value}` to matching `series_id`s.
         getter inverted = {} of {String, String} => Set(UInt64)
+        # Reference-counted map of `label_name => {label_value => active_series_count}`.
         getter label_values = {} of String => Hash(String, Int64)
+        # Reference-counted map of `{metric_name, service_name, attributes_json}` tuples.
         getter tuple_counts = {} of {String, String, String} => Int64
 
+        # Inserts `entry` into the bucket and updates inverted postings, label value counts, and tuple counts.
         def insert(entry : SeriesEntry) : Nil
           sid = entry.series_id
           @entries[sid] = entry
@@ -133,6 +140,7 @@ module QueryFlow
           @tuple_counts[tkey] = (@tuple_counts[tkey]? || 0_i64) + 1_i64
         end
 
+        # Removes the series `sid` from the bucket and decrements/prunes all associated index entries.
         def remove(sid : UInt64) : SeriesEntry?
           entry = @entries.delete(sid)
           return nil unless entry
@@ -165,10 +173,12 @@ module QueryFlow
           entry
         end
 
+        # Returns `true` when this tenant bucket contains no active series.
         def empty? : Bool
           @entries.empty?
         end
 
+        # Returns the number of active series stored in this tenant bucket.
         def size : Int32
           @entries.size
         end
@@ -176,9 +186,13 @@ module QueryFlow
 
       # Comparison operator for `SeriesStore::LabelMatcher` (`=`, `!=`, `=~`, `!~`).
       enum LabelMatchOp : UInt8
+        # Exact label value equality (`=`).
         Eq
+        # Label value inequality (`!=`).
         Neq
+        # Full-string regular expression match (`=~`).
         Regex
+        # Negated full-string regular expression match (`!~`).
         NotRegex
       end
 
@@ -607,6 +621,7 @@ module QueryFlow
         end
       end
 
+      # Evicts all entries in `bucket` with `last_seen_ns < cutoff_ns` under caller-held write lock.
       private def evict_bucket_unlocked(bucket : TenantBucket, cutoff_ns : Int64) : Int64
         stale_ids = [] of UInt64
         bucket.entries.each do |sid, entry|
@@ -619,6 +634,7 @@ module QueryFlow
         stale_ids.size.to_i64
       end
 
+      # Evaluates exact `{label, value}` equality matchers against `bucket`'s inverted postings.
       private def match_bucket_unlocked(
         bucket : TenantBucket,
         eq_matchers : Array({String, String}),
@@ -655,6 +671,8 @@ module QueryFlow
         out
       end
 
+      # Evaluates arbitrary `LabelMatcher` predicates (`=`, `!=`, `=~`, `!~`) against `bucket`
+      # using inverted postings intersection/union plus residual filtering.
       private def match_bucket_full_unlocked(
         bucket : TenantBucket,
         matchers : Array(LabelMatcher),
@@ -786,6 +804,7 @@ module QueryFlow
         results
       end
 
+      # Returns `true` if `sid` is present in every posting set from `start_idx` onward.
       @[AlwaysInline]
       private def in_all_sets?(sid : UInt64, sets : Array(Set(UInt64)), start_idx : Int32) : Bool
         i = start_idx
@@ -796,6 +815,7 @@ module QueryFlow
         true
       end
 
+      # Returns `true` if `sid` appears in at least one posting set of every regex union group.
       @[AlwaysInline]
       private def in_all_unions?(sid : UInt64, unions : Array({Int32, Array(Set(UInt64))})) : Bool
         unions.each do |(_, group)|
@@ -811,6 +831,7 @@ module QueryFlow
         true
       end
 
+      # Evaluates all unindexed `residual` label matchers against `labels`.
       @[AlwaysInline]
       private def residual_matches?(labels : Hash(String, String), residual : Array(LabelMatcher)) : Bool
         residual.each do |m|
@@ -819,6 +840,7 @@ module QueryFlow
         true
       end
 
+      # Intersects all equality and `IN`-list string filter values on `col_name` across `filters`.
       private def intersect_string_filters(filters : Array(LogicalExpr), col_name : String) : Set(String)?
         allowed : Set(String)? = nil
         filters.each do |expr|
@@ -835,6 +857,7 @@ module QueryFlow
         allowed
       end
 
+      # Extracts an allowed set of string literals for `col_name` from an equality or `IN` predicate.
       private def extract_string_filter(expr : LogicalExpr, col_name : String) : Set(String)?
         case expr
         when BinaryExpr
